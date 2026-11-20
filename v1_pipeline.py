@@ -106,7 +106,19 @@ print('tau=-1 (never new):', round(map5(rank_top5(res_val, len(val), -1.0), trut
 print('tau=9  (always new first):', round(map5(rank_top5(res_val, len(val), 9.0), truth_l), 4))
 print('tuned:', round(map5(rank_top5(res_val, len(val), best_tau), truth_l), 4), best_tau)
 
-# TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
+# --- error analysis ---
+vp, vs = predict(gal, val, best_tau, with_scores=True)
+val['pred'] = vp
+def one(p, y):
+    for k, lab in enumerate(p, 1):
+        if lab == y: return 1.0 / k
+    return 0.0
+val['ap'] = [one(p, y) for p, y in zip(val['pred'], val['truth'])]
+val['kind'] = np.where(val['truth'] == 'new_individual', 'new', 'known')
+print('overall val MAP@5:', round(val['ap'].mean(), 4))
+print(val.groupby('species')['ap'].agg(['mean', 'size']).round(3), '\n')
+print(val.groupby('kind')['ap'].agg(['mean', 'size']).round(3), '\n')
+print(val.groupby(val['viewpoint'].fillna('missing'))['ap'].agg(['mean', 'size']).sort_values('size', ascending=False).round(3))
 # ===== END part4_himanshu =====
 
 # ===== BEGIN part3b_bhawna - owner: Bhawna - error analysis, final fit, submission file =====
