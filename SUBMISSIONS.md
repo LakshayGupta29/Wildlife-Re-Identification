@@ -1,0 +1,17 @@
+# Kaggle submissions
+
+One row per Kaggle submission. The tag is the Kaggle notebook version name; it includes the date and identifies the exact notebook version that produced the submission file.
+
+| # | Tag (Kaggle notebook version) | Date | Submitted by | Model / change | Val MAP@5 | Public LB |
+|---|---|---|---|---|---|---|
+| 1 | `v1a-raw-max-2026-11-20` | 2026-11-20 | Himanshu | Raw MiewID features, cosine, best image per identity, `new_individual` score tuned per species | 0.93 (see note 1) | 0.67725 |
+| 2 | `v1b-raw-mean2-2026-11-20` | 2026-11-20 | Himanshu | Fixed validation split (identity-level hold-out); mean of two best images per identity | 0.761 | 0.74223 |
+| 3 | `v1c-center-max-2026-11-20` | 2026-11-20 | Himanshu | Mean-centred features; best image per identity; tau pooled over four validation splits | 0.766 (see note 2) | 0.76642 |
+
+Notes
+1. The v1a validation split was 92.7% `new_individual`, so its score was inflated. The split was fixed in v1b (46% new).
+2. Out-of-sample estimate: tau tuned on two splits and scored on the other two.
+
+Observations: the max over images beat the mean of the two best (0.775 vs 0.750 on four splits); a same-viewpoint bonus lowered the score and was dropped.
+
+**Final submission selected on Kaggle (up to 1):** to be decided before the deadline (currently best: `v1c-center-max-2026-11-20`).
