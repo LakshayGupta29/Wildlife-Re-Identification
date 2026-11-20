@@ -42,18 +42,82 @@ feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
 def X(df): return feat[[row_of[str(i)] for i in df['id']]]
 print(train.shape, test.shape, feat.shape)
 
-# ===== BEGIN part3a_bhawna - owner: Bhawna - data exploration =====
-# TODO(Bhawna): paste the code from snippets/part3a_bhawna.py here
-# ===== END part3a_bhawna =====
 
-# ===== BEGIN part2_varun - owner: Varun - metric + validation split + checks =====
-# TODO(Varun): paste the code from snippets/part2_varun.py here
-# ===== END part2_varun =====
+print(train.groupby('species')['identity'].nunique().rename('identities'))
+print(test['species'].value_counts().rename('test images'))
+per_id = train.groupby('identity').size()
+print('images per identity: min', per_id.min(), 'median', per_id.median(), 'max', per_id.max())
+print('identities with 1 image:', (per_id == 1).sum(), 'of', len(per_id))
+print(train['viewpoint'].value_counts(dropna=False).head(12))
+per_id.hist(bins=40); plt.xlabel('train images per identity'); plt.ylabel('identities'); plt.show()
 
-# ===== BEGIN part1_lakshay - owner: Lakshay - identity_scores and rank_top5/predict =====
-# TODO(Lakshay): paste the code from snippets/part1_lakshay.py here
-# ===== END part1_lakshay =====
+def map5(preds, truth):
+    tot = 0.0
+    for p, y in zip(preds, truth):
+        for k, lab in enumerate(p[:5], start=1):
+            if lab == y:
+                tot += 1.0 / k; break
+    return tot / len(truth)
 
+print(round(map5([['LEO0317','LEO0102'], ['HYE0007','HYE0042','new_individual'],
+                  ['LEO0102','LEO0009','new_individual'], ['new_individual','HYE0198']],
+                 ['LEO0317','HYE0042','new_individual','HYE0011']), 3))
+
+NEW_FRAC, KNOWN_FRAC = 0.15, 0.30
+
+def make_split(train, seed=SEED):
+    r = np.random.default_rng(seed)
+    val_idx, val_label = [], []
+    for sp, g in train.groupby('species'):
+        idents = np.array(g['identity'].unique(), dtype=object); r.shuffle(idents)
+        n_new = max(1, int(round(NEW_FRAC * len(idents))))
+        new_ids = set(idents[:n_new])
+        for i in g.index[g['identity'].isin(new_ids)]:
+            val_idx.append(i); val_label.append('new_individual')
+        for ident in idents[n_new:]:
+            rows = g.index[g['identity'] == ident].to_numpy()
+            if len(rows) >= 2 and r.random() < KNOWN_FRAC:
+                i = r.choice(rows); val_idx.append(i); val_label.append(ident)
+    val = train.loc[val_idx].copy(); val['truth'] = val_label
+    gal = train.drop(index=val_idx)
+    return gal.reset_index(drop=True), val.reset_index(drop=True)
+
+gal, val = make_split(train)
+print('gallery', len(gal), '| validation', len(val), '| val new_individual share', round((val.truth == 'new_individual').mean(), 3))
+
+def identity_scores(gal, query, agg='max'):
+    res = {}
+    Xg_all, Xq_all = X(gal), X(query)
+    for sp in query['species'].unique():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]
+        qi = np.where(query['species'].to_numpy() == sp)[0]
+        labs = gal['identity'].to_numpy()[gi]
+        order = np.argsort(labs, kind='stable'); labs_s = labs[order]
+        uniq, start = np.unique(labs_s, return_index=True)
+        S = Xq_all[qi] @ Xg_all[gi][order].T                      
+        if agg == 'max':
+            best = np.maximum.reduceat(S, start, axis=1)          
+        elif agg == 'mean2':
+            ends = np.append(start[1:], S.shape[1]); cols = []
+            for s0, e0 in zip(start, ends):
+                blk = S[:, s0:e0]
+                cols.append(np.partition(blk, -2, axis=1)[:, -2:].mean(1) if blk.shape[1] >= 2 else blk[:, 0])
+            best = np.stack(cols, axis=1)
+        else:
+            raise ValueError(agg)
+        res[sp] = (qi, uniq, best)
+    return res
+
+def rank_top5(res, n_queries, tau, topk=5, with_scores=False):
+    out = [None] * n_queries; sc = [None] * n_queries
+    for sp, (qi, uniq, best) in res.items():
+        t = tau[sp] if isinstance(tau, dict) else tau
+        cand = np.concatenate([best, np.full((len(qi), 1), t, dtype=best.dtype)], axis=1)
+        names = np.concatenate([uniq, ['new_individual']])
+        top = np.argsort(-cand, axis=1)[:, :topk]
+        for a, q in enumerate(qi):
+            out[q] = [names[j] for j in top[a]]; sc[q] = [float(cand[a, j]) for j in top[a]]
+    return (out, sc) if with_scores else out
 
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
