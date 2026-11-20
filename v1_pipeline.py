@@ -15,7 +15,7 @@ rng = np.random.default_rng(SEED)
 # ===== CONFIG (change between submissions; commit each change with the tag) =====
 FEATURE_MODE = 'raw'     # 'raw' or 'pca_whiten'
 PCA_DIM = 256            # used only when FEATURE_MODE == 'pca_whiten'
-RUN_NAME = 'v1-raw'      # shows up in the output file name
+RUN_NAME = 'v1b-raw-mean2'      # shows up in the output file name
 
 def find_data_dir():
     if os.environ.get('DATA_DIR'): return os.environ['DATA_DIR']
@@ -161,7 +161,7 @@ print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau',
 
 # --- tune tau per species on validation ---
 taus = np.round(np.arange(0.0, 1.0001, 0.02), 2)
-res_val = identity_scores(gal, val)                  # similarities computed once, reused for every tau
+res_val = identity_scores(gal, val, 'mean2')                  # similarities computed once, reused for every tau
 truth_all = val['truth'].tolist(); species_all = val['species'].to_numpy()
 best_tau, rows = {}, []
 for sp in sorted(val['species'].unique()):
@@ -177,14 +177,14 @@ plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5'); plt.
 print(pd.DataFrame(rows, columns=['species', 'n_val', 'MAP@5 never new', 'MAP@5 tuned', 'best tau']))
 
 # --- extremes of tau ---
-res_val = identity_scores(gal, val)
+res_val = identity_scores(gal, val, 'mean2')
 truth_l = val['truth'].tolist()
 print('tau=-1 (never new):', round(map5(rank_top5(res_val, len(val), -1.0), truth_l), 4))
 print('tau=9  (always new first):', round(map5(rank_top5(res_val, len(val), 9.0), truth_l), 4))
 print('tuned:', round(map5(rank_top5(res_val, len(val), best_tau), truth_l), 4), best_tau)
 
 # --- error analysis ---
-vp, vs = predict(gal, val, best_tau, with_scores=True)
+vp, vs = predict(gal, val, best_tau, agg='mean2', with_scores=True)
 val['pred'] = vp
 def one(p, y):
     for k, lab in enumerate(p, 1):
@@ -199,7 +199,7 @@ print(val.groupby(val['viewpoint'].fillna('missing'))['ap'].agg(['mean', 'size']
 
 # ===== final fit and submission file =====
 # --- final fit on all training data and submission file ---
-test_pred = predict(train, test, best_tau)
+test_pred = predict(train, test, best_tau, agg='mean2')
 sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
 # format checks from the problem statement
 assert len(sub) == len(test) and sub['id'].is_unique
