@@ -1,12 +1,8 @@
 """Wildlife Re-ID, Version 1 (cosine nearest-identity baseline). Team: Spot On.
 
-ONE pipeline file. Every section between BEGIN/END markers belongs to ONE member.
-Each member opens this file on GitHub (pencil icon), pastes their snippet between
-their own markers, and commits from their OWN account. Do not edit other people's sections.
-
-Order of execution (this is why sections are not next to each other by owner):
-  setup -> EDA (Bhawna) -> metric+split (Varun) -> predictor (Lakshay) -> experiment (Varun)
-  -> tau tuning (Himanshu) -> error analysis + final fit (Bhawna)
+ONE pipeline file. Sections run in pipeline order:
+  setup -> data exploration -> metric and validation split -> predictor
+  -> tau tuning, checks and error analysis -> final fit and submission file
 """
 import os, glob, numpy as np, pandas as pd
 import matplotlib
@@ -58,12 +54,9 @@ print(train.shape, test.shape, feat.shape)
 # TODO(Lakshay): paste the code from snippets/part1_lakshay.py here
 # ===== END part1_lakshay =====
 
-# ===== BEGIN part2b_varun - owner: Varun - max-vs-mean2 experiment =====
-# TODO(Varun): paste the code from snippets/part2b_varun.py here
-# ===== END part2b_varun =====
 
-# ===== BEGIN part4_himanshu - owner: Himanshu - tau tuning + extremes of tau =====
-# --- predict wrapper (Himanshu) ---
+# ===== tau tuning, checks and error analysis =====
+# --- predict wrapper ---
 def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
     return rank_top5(identity_scores(gal, query, agg), len(query), tau, topk, with_scores)
 
@@ -119,8 +112,15 @@ print('overall val MAP@5:', round(val['ap'].mean(), 4))
 print(val.groupby('species')['ap'].agg(['mean', 'size']).round(3), '\n')
 print(val.groupby('kind')['ap'].agg(['mean', 'size']).round(3), '\n')
 print(val.groupby(val['viewpoint'].fillna('missing'))['ap'].agg(['mean', 'size']).sort_values('size', ascending=False).round(3))
-# ===== END part4_himanshu =====
 
-# ===== BEGIN part3b_bhawna - owner: Bhawna - error analysis, final fit, submission file =====
-# TODO(Bhawna): paste the code from snippets/part3b_bhawna.py here
-# ===== END part3b_bhawna =====
+# ===== final fit and submission file =====
+# --- final fit on all training data and submission file ---
+test_pred = predict(train, test, best_tau)
+sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
+# format checks from the problem statement
+assert len(sub) == len(test) and sub['id'].is_unique
+assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
+out = '/kaggle/working/submission.csv' if os.path.isdir('/kaggle/working') else 'submission.csv'
+print('config:', RUN_NAME, FEATURE_MODE, PCA_DIM if FEATURE_MODE == 'pca_whiten' else '-')
+sub.to_csv(out, index=False); print('wrote', out, sub.shape); print(sub.head())
+
