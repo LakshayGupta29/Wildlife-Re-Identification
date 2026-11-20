@@ -82,6 +82,23 @@ for agg in ['max', 'mean2']:
         rows.append((agg, t, map5(rank_top5(res_v, len(val), t), val['truth'].tolist())))
 print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau', columns='agg', values='val MAP@5').round(4))
 
+# --- tune tau per species on validation ---
+taus = np.round(np.arange(0.0, 1.0001, 0.02), 2)
+res_val = identity_scores(gal, val)                  # similarities computed once, reused for every tau
+truth_all = val['truth'].tolist(); species_all = val['species'].to_numpy()
+best_tau, rows = {}, []
+for sp in sorted(val['species'].unique()):
+    idx = np.where(species_all == sp)[0]; truth_sp = [truth_all[i] for i in idx]; res = []
+    for t in taus:
+        preds = rank_top5(res_val, len(val), {s: (t if s == sp else 0.0) for s in res_val})
+        res.append((t, map5([preds[i] for i in idx], truth_sp)))
+    res = np.array(res); j = res[:, 1].argmax(); best_tau[sp] = float(res[j, 0])
+    never = rank_top5(res_val, len(val), {s: -1.0 for s in res_val})
+    rows.append((sp, len(idx), map5([never[i] for i in idx], truth_sp), res[j, 1], res[j, 0]))
+    plt.plot(res[:, 0], res[:, 1], label=sp)
+plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5'); plt.legend(); plt.show()
+print(pd.DataFrame(rows, columns=['species', 'n_val', 'MAP@5 never new', 'MAP@5 tuned', 'best tau']))
+
 # TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
 # ===== END part4_himanshu =====
 
