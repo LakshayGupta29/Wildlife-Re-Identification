@@ -99,6 +99,13 @@ for sp in sorted(val['species'].unique()):
 plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5'); plt.legend(); plt.show()
 print(pd.DataFrame(rows, columns=['species', 'n_val', 'MAP@5 never new', 'MAP@5 tuned', 'best tau']))
 
+# --- extremes of tau ---
+res_val = identity_scores(gal, val)
+truth_l = val['truth'].tolist()
+print('tau=-1 (never new):', round(map5(rank_top5(res_val, len(val), -1.0), truth_l), 4))
+print('tau=9  (always new first):', round(map5(rank_top5(res_val, len(val), 9.0), truth_l), 4))
+print('tuned:', round(map5(rank_top5(res_val, len(val), best_tau), truth_l), 4), best_tau)
+
 # TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
 # ===== END part4_himanshu =====
 
