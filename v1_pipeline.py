@@ -67,6 +67,13 @@ print(train.shape, test.shape, feat.shape)
 def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
     return rank_top5(identity_scores(gal, query, agg), len(query), tau, topk, with_scores)
 
+# --- leakage checks and metric tests ---
+assert set(gal['id']).isdisjoint(set(val['id'])), 'val images must not be in the gallery'
+assert not set(val[val.truth == 'new_individual']['identity']) & set(gal['identity']), 'new individuals must have NO gallery images'
+assert val[val.truth != 'new_individual']['identity'].isin(gal['identity']).all()
+assert map5([['A','B']], ['A']) == 1.0 and abs(map5([['B','A']], ['A']) - 0.5) < 1e-9 and map5([['B','C']], ['A']) == 0.0
+print('checks passed')
+
 # TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
 # ===== END part4_himanshu =====
 
