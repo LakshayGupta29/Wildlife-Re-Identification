@@ -63,6 +63,10 @@ print(train.shape, test.shape, feat.shape)
 # ===== END part2b_varun =====
 
 # ===== BEGIN part4_himanshu - owner: Himanshu - tau tuning + extremes of tau =====
+# --- predict wrapper (Himanshu) ---
+def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
+    return rank_top5(identity_scores(gal, query, agg), len(query), tau, topk, with_scores)
+
 # TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
 # ===== END part4_himanshu =====
 
