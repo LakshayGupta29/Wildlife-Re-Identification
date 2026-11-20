@@ -74,6 +74,14 @@ assert val[val.truth != 'new_individual']['identity'].isin(gal['identity']).all(
 assert map5([['A','B']], ['A']) == 1.0 and abs(map5([['B','A']], ['A']) - 0.5) < 1e-9 and map5([['B','C']], ['A']) == 0.0
 print('checks passed')
 
+# --- experiment: max vs mean of two best images ---
+rows = []
+for agg in ['max', 'mean2']:
+    res_v = identity_scores(gal, val, agg)
+    for t in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]:
+        rows.append((agg, t, map5(rank_top5(res_v, len(val), t), val['truth'].tolist())))
+print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau', columns='agg', values='val MAP@5').round(4))
+
 # TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
 # ===== END part4_himanshu =====
 
