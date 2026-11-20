@@ -76,7 +76,7 @@ def make_split(train, seed=SEED):
             keep = r.choice(rows, size=min(NEW_MAX_IMGS, len(rows)), replace=False)
             for i in keep:
                 val_idx.append(i); val_label.append('new_individual')
-            drop_idx += [i for i in rows if i not in set(keep)]   # remaining images of a new identity stay out of the gallery
+            drop_idx += [i for i in rows if i not in set(keep)]   
         for ident in idents[n_new:]:
             rows = g.index[g['identity'] == ident].to_numpy()
             if len(rows) >= 2 and r.random() < KNOWN_FRAC:
@@ -84,24 +84,7 @@ def make_split(train, seed=SEED):
     val = train.loc[val_idx].copy(); val['truth'] = val_label
     gal = train.drop(index=val_idx + drop_idx)
     return gal.reset_index(drop=True), val.reset_index(drop=True)
-
-def make_split(train, seed=SEED):
-    r = np.random.default_rng(seed)
-    val_idx, val_label = [], []
-    for sp, g in train.groupby('species'):
-        idents = np.array(g['identity'].unique(), dtype=object); r.shuffle(idents)
-        n_new = max(1, int(round(NEW_FRAC * len(idents))))
-        new_ids = set(idents[:n_new])
-        for i in g.index[g['identity'].isin(new_ids)]:
-            val_idx.append(i); val_label.append('new_individual')
-        for ident in idents[n_new:]:
-            rows = g.index[g['identity'] == ident].to_numpy()
-            if len(rows) >= 2 and r.random() < KNOWN_FRAC:
-                i = r.choice(rows); val_idx.append(i); val_label.append(ident)
-    val = train.loc[val_idx].copy(); val['truth'] = val_label
-    gal = train.drop(index=val_idx)
-    return gal.reset_index(drop=True), val.reset_index(drop=True)
-
+  
 gal, val = make_split(train)
 print('gallery', len(gal), '| validation', len(val), '| val new_individual share', round((val.truth == 'new_individual').mean(), 3))
 
