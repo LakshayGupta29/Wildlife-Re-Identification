@@ -142,32 +142,33 @@ for agg in ['max', 'mean2']:
         rows.append((agg, t, map5(rank_top5(res_v, len(val), t), val['truth'].tolist())))
 print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau', columns='agg', values='val MAP@5').round(4))
 
-# --- tune tau per species on validation ---
+# --- tune tau per species, pooled over several validation splits ---
 taus = np.round(np.arange(0.0, 1.0001, 0.02), 2)
-res_val = identity_scores(gal, val, 'mean2')                  # similarities computed once, reused for every tau
-truth_all = val['truth'].tolist(); species_all = val['species'].to_numpy()
+splits = [make_split(train, seed=sd) for sd in range(4)]
+res_all = [identity_scores(g, v, 'max') for g, v in splits]   # similarities computed once, reused for every tau
 best_tau, rows = {}, []
-for sp in sorted(val['species'].unique()):
-    idx = np.where(species_all == sp)[0]; truth_sp = [truth_all[i] for i in idx]; res = []
-    for t in taus:
-        preds = rank_top5(res_val, len(val), {s: (t if s == sp else 0.0) for s in res_val})
-        res.append((t, map5([preds[i] for i in idx], truth_sp)))
-    res = np.array(res); j = res[:, 1].argmax(); best_tau[sp] = float(res[j, 0])
-    never = rank_top5(res_val, len(val), {s: -1.0 for s in res_val})
-    rows.append((sp, len(idx), map5([never[i] for i in idx], truth_sp), res[j, 1], res[j, 0]))
-    plt.plot(res[:, 0], res[:, 1], label=sp)
-plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5'); plt.legend(); plt.show()
-print(pd.DataFrame(rows, columns=['species', 'n_val', 'MAP@5 never new', 'MAP@5 tuned', 'best tau']))
+for sp in sorted(train['species'].unique()):
+    curve = np.zeros(len(taus)); n_sp = 0
+    for (g, v), rs in zip(splits, res_all):
+        idx = np.where(v['species'].to_numpy() == sp)[0]; truth_sp = [v['truth'].iloc[i] for i in idx]; n_sp += len(idx)
+        for a, t in enumerate(taus):
+            preds = rank_top5(rs, len(v), {s: (t if s == sp else 0.0) for s in rs})
+            curve[a] += map5([preds[i] for i in idx], truth_sp) * len(idx)
+    curve /= n_sp; j = curve.argmax(); best_tau[sp] = float(taus[j])
+    rows.append((sp, n_sp, curve[0], curve[j], taus[j]))
+    plt.plot(taus, curve, label=sp)
+plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5 (4 splits)'); plt.legend(); plt.show()
+print(pd.DataFrame(rows, columns=['species', 'n_val (4 splits)', 'MAP@5 tau=0', 'MAP@5 tuned', 'best tau']))
 
 # --- extremes of tau ---
-res_val = identity_scores(gal, val, 'mean2')
+res_val = identity_scores(gal, val, 'max')
 truth_l = val['truth'].tolist()
 print('tau=-1 (never new):', round(map5(rank_top5(res_val, len(val), -1.0), truth_l), 4))
 print('tau=9  (always new first):', round(map5(rank_top5(res_val, len(val), 9.0), truth_l), 4))
 print('tuned:', round(map5(rank_top5(res_val, len(val), best_tau), truth_l), 4), best_tau)
 
 # --- error analysis ---
-vp, vs = predict(gal, val, best_tau, agg='mean2', with_scores=True)
+vp, vs = predict(gal, val, best_tau, agg='max', with_scores=True)
 val['pred'] = vp
 def one(p, y):
     for k, lab in enumerate(p, 1):
@@ -182,7 +183,7 @@ print(val.groupby(val['viewpoint'].fillna('missing'))['ap'].agg(['mean', 'size']
 
 # ===== final fit and submission file =====
 # --- final fit on all training data and submission file ---
-test_pred = predict(train, test, best_tau, agg='mean2')
+test_pred = predict(train, test, best_tau, agg='max')
 sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
 # format checks from the problem statement
 assert len(sub) == len(test) and sub['id'].is_unique
