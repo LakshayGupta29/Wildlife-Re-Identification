@@ -11,6 +11,3 @@ Only work that exists in the commit history is listed here.
 
 Version 1b changed the validation split (Lakshay) and the aggregation and tau tuning (Himanshu). Version 1c changed the feature setup (Lakshay) and the tau tuning and aggregation (Himanshu).
 
-## Cross-explanation check (for the viva)
-- [ ] Lakshay explains Himanshu's part
-- [ ] Himanshu explains Lakshay's part
