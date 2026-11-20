@@ -1,0 +1,71 @@
+"""Wildlife Re-ID, Version 1 (cosine nearest-identity baseline). Team: Spot On.
+
+ONE pipeline file. Every section between BEGIN/END markers belongs to ONE member.
+Each member opens this file on GitHub (pencil icon), pastes their snippet between
+their own markers, and commits from their OWN account. Do not edit other people's sections.
+
+Order of execution (this is why sections are not next to each other by owner):
+  setup -> EDA (Bhawna) -> metric+split (Varun) -> predictor (Lakshay) -> experiment (Varun)
+  -> tau tuning (Himanshu) -> error analysis + final fit (Bhawna)
+"""
+import os, glob, numpy as np, pandas as pd
+import matplotlib
+if os.environ.get('HEADLESS'): matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+pd.set_option('display.width', 140)
+SEED = 0
+rng = np.random.default_rng(SEED)
+
+# ===== CONFIG (change between submissions; commit each change with the tag) =====
+FEATURE_MODE = 'raw'     # 'raw' or 'pca_whiten'
+PCA_DIM = 256            # used only when FEATURE_MODE == 'pca_whiten'
+RUN_NAME = 'v1-raw'      # shows up in the output file name
+
+def find_data_dir():
+    if os.environ.get('DATA_DIR'): return os.environ['DATA_DIR']
+    for root in ['/kaggle/input', './data', '.']:
+        hits = glob.glob(os.path.join(root, '**', 'train.csv'), recursive=True)
+        if hits: return os.path.dirname(hits[0])
+    raise FileNotFoundError('train.csv not found; set DATA_DIR')
+DATA_DIR = find_data_dir(); print('DATA_DIR =', DATA_DIR)
+
+# ===== load data (shared setup, same for everyone) =====
+train = pd.read_csv(f'{DATA_DIR}/train.csv')
+test  = pd.read_csv(f'{DATA_DIR}/test.csv')
+ids   = pd.read_csv(f'{DATA_DIR}/miewid_ids.csv')
+feat  = np.load(f'{DATA_DIR}/miewid_features.npy').astype(np.float32)
+id_col = ids.columns[0]
+row_of = {i: r for r, i in enumerate(ids[id_col].astype(str))}   # image id -> row in feature file
+assert len(row_of) == len(feat)
+
+if FEATURE_MODE == 'pca_whiten':
+    from sklearn.decomposition import PCA
+    feat = PCA(n_components=PCA_DIM, whiten=True, random_state=SEED).fit_transform(feat).astype(np.float32)
+# L2-normalise so that dot product = cosine similarity
+feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
+def X(df): return feat[[row_of[str(i)] for i in df['id']]]
+print(train.shape, test.shape, feat.shape)
+
+# ===== BEGIN part3a_bhawna - owner: Bhawna - data exploration =====
+# TODO(Bhawna): paste the code from snippets/part3a_bhawna.py here
+# ===== END part3a_bhawna =====
+
+# ===== BEGIN part2_varun - owner: Varun - metric + validation split + checks =====
+# TODO(Varun): paste the code from snippets/part2_varun.py here
+# ===== END part2_varun =====
+
+# ===== BEGIN part1_lakshay - owner: Lakshay - identity_scores and rank_top5/predict =====
+# TODO(Lakshay): paste the code from snippets/part1_lakshay.py here
+# ===== END part1_lakshay =====
+
+# ===== BEGIN part2b_varun - owner: Varun - max-vs-mean2 experiment =====
+# TODO(Varun): paste the code from snippets/part2b_varun.py here
+# ===== END part2b_varun =====
+
+# ===== BEGIN part4_himanshu - owner: Himanshu - tau tuning + extremes of tau =====
+# TODO(Himanshu): paste the code from snippets/part4_himanshu.py here
+# ===== END part4_himanshu =====
+
+# ===== BEGIN part3b_bhawna - owner: Bhawna - error analysis, final fit, submission file =====
+# TODO(Bhawna): paste the code from snippets/part3b_bhawna.py here
+# ===== END part3b_bhawna =====
