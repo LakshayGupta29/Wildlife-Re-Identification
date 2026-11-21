@@ -162,6 +162,12 @@ def identity_scores(gal, query, agg='max'):
             best = np.stack(cols, axis=1)
         else:
             raise ValueError(agg)
+        if CENTROID_W:
+            G = Xg_all[gi][order]
+            centroids = np.add.reduceat(G, start, axis=0)
+            centroids = centroids / (np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-12)
+            sim_centroid = Xq_all[qi] @ centroids.T
+            best = best + CENTROID_W * (sim_centroid - best)
         res[sp] = (qi, uniq, best)
     return res
 
