@@ -1,4 +1,4 @@
-"""Wildlife Re-ID, Version 2a (PCA-whitened features). Team: Spot On.
+"""Wildlife Re-ID, Version 2b (PCA-whitened features + identity centroids). Team: Spot On.
 
 ONE pipeline file. Sections run in pipeline order:
   setup -> data exploration -> metric and validation split -> predictor
@@ -16,7 +16,7 @@ rng = np.random.default_rng(SEED)
 FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.01        # added to every PCA variance (relative to the mean variance) before dividing
-CENTROID_W = 0.5
+CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
 RUN_NAME = 'v2b-centroid'  # shows up in the output file name
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
@@ -163,11 +163,12 @@ def identity_scores(gal, query, agg='max'):
         else:
             raise ValueError(agg)
         if CENTROID_W:
+            # centroid of an identity = its gallery descriptors added up and scaled to length 1; compare the query with it too
             G = Xg_all[gi][order]
             centroids = np.add.reduceat(G, start, axis=0)
             centroids = centroids / (np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-12)
             sim_centroid = Xq_all[qi] @ centroids.T
-            best = best + CENTROID_W * (sim_centroid - best)
+            best = best + CENTROID_W * (sim_centroid - best)  # blend: max similarity moves towards the centroid similarity
         res[sp] = (qi, uniq, best)
     return res
 
@@ -287,6 +288,8 @@ score_center, taus_center = score_features(F_center)
 score_white, taus_white = score_features(F_white)
 cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
 print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
+
+# --- effect of the centroid weight (0 = v2a) on the whitened features ---
 w_rows = []
 for w in [0.0, 0.3, 0.5, 0.7]:
     CENTROID_W_BACKUP, CENTROID_W = CENTROID_W, w
