@@ -13,9 +13,9 @@ SEED = 0
 rng = np.random.default_rng(SEED)
 
 # ===== CONFIG (change between submissions; commit each change with the tag) =====
-FEATURE_MODE = 'center'     # 'raw', 'center' or 'pca_whiten'
+FEATURE_MODE = 'center'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 256            # used only when FEATURE_MODE == 'pca_whiten'
-RUN_NAME = 'v1b-raw-max'      # shows up in the output file name
+RUN_NAME = 'v1c-center-max'      # shows up in the output file name
 
 def find_data_dir():
     if os.environ.get('DATA_DIR'): return os.environ['DATA_DIR']
@@ -38,7 +38,7 @@ if FEATURE_MODE == 'pca_whiten':
     from sklearn.decomposition import PCA
     feat = PCA(n_components=PCA_DIM, whiten=True, random_state=SEED).fit_transform(feat).astype(np.float32)
 if FEATURE_MODE == 'center':
-    feat = feat - feat[[row_of[str(i)] for i in train['id']]].mean(0, keepdims=True) 
+    feat = feat - feat[[row_of[str(i)] for i in train['id']]].mean(0, keepdims=True)   # subtract the mean training vector
 # L2-normalise so that dot product = cosine similarity
 feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
 def X(df): return feat[[row_of[str(i)] for i in df['id']]]
@@ -78,7 +78,7 @@ def make_split(train, seed=SEED):
             keep = r.choice(rows, size=min(NEW_MAX_IMGS, len(rows)), replace=False)
             for i in keep:
                 val_idx.append(i); val_label.append('new_individual')
-            drop_idx += [i for i in rows if i not in set(keep)]   
+            drop_idx += [i for i in rows if i not in set(keep)]   # remaining images of a new identity stay out of the gallery
         for ident in idents[n_new:]:
             rows = g.index[g['identity'] == ident].to_numpy()
             if len(rows) >= 2 and r.random() < KNOWN_FRAC:
