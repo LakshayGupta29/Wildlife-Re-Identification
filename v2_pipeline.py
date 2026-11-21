@@ -7,13 +7,10 @@ pd.set_option('display.width', 140)
 SEED = 0
 rng = np.random.default_rng(SEED)
 
-# ===== CONFIG (change between submissions; commit each change with the tag) =====
 FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.01        # added to every PCA variance (relative to the mean variance) before dividing
 RUN_NAME = 'v2a-whiten'  # shows up in the output file name
-# TODO[Lakshay] (config wiring): check that PCA_DIM and WHITEN_REG are the only knobs the whitening block uses, and that the
-#   'config:' print at the end of the file shows them; add a short comment on what each knob does.
 
 def find_data_dir():
     if os.environ.get('DATA_DIR'): return os.environ['DATA_DIR']
@@ -260,9 +257,6 @@ score_white, taus_white = score_features(F_white)
 cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
 print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
 
-# --- error analysis ---
-# TODO[Bhawna] (error analysis): the groupby tables below give MAP@5 by species, known/new and viewpoint; add 2-3 lines saying
-#   which group is weakest and why (for example leopards, rare viewpoints, single-image identities).
 vp, vs = predict(gal, val, best_tau, agg='max', with_scores=True)
 val['pred'] = vp
 def one(p, y):
@@ -271,11 +265,20 @@ def one(p, y):
     return 0.0
 val['ap'] = [one(p, y) for p, y in zip(val['pred'], val['truth'])]
 val['kind'] = np.where(val['truth'] == 'new_individual', 'new', 'known')
-print('overall val MAP@5:', round(val['ap'].mean(), 4))
-print(val.groupby('species')['ap'].agg(['mean', 'size']).round(3), '\n')
-print(val.groupby('kind')['ap'].agg(['mean', 'size']).round(3), '\n')
-print(val.groupby(val['viewpoint'].fillna('missing'))['ap'].agg(['mean', 'size']).sort_values('size', ascending=False).round(3))
+def group_table(val, key):
+    t = val.groupby(key)['ap'].agg(['mean', 'size'])
+    return t.sort_values('size', ascending=False).round(3)
 
+def error_report(val, min_size=20):
+    print('overall val MAP@5:', round(val['ap'].mean(), 4))
+    groups = [('species', val['species']), ('known / new', val['kind']), ('viewpoint', val['viewpoint'].fillna('missing'))]
+    for name, key in groups:
+        t = group_table(val, key)
+        print(t, '\n')
+        big = t[t['size'] >= min_size]
+        weakest = big['mean'].idxmin()
+        print(f'weakest {name} (at least {min_size} examples):', weakest, round(big['mean'].min(), 3), '\n')
+error_report(val)
 # ===== final fit and submission file =====
 # --- final fit on all training data and submission file ---
 test_pred = predict(train, test, best_tau, agg='max')
