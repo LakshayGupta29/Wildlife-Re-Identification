@@ -192,6 +192,39 @@ print('tau=-1 (never new):', round(map5(rank_top5(res_val, len(val), -1.0), trut
 print('tau=9  (always new first):', round(map5(rank_top5(res_val, len(val), 9.0), truth_l), 4))
 print('tuned:', round(map5(rank_top5(res_val, len(val), best_tau), truth_l), 4), best_tau)
 
+# --- before/after: centred features (v1c) vs whitened features, same validation splits ---
+def l2norm(a):
+    """scale every row to length 1, so a dot product between two rows is their cosine similarity"""
+    lengths = np.linalg.norm(a, axis=1, keepdims=True)
+    return a / (lengths + 1e-12)
+
+def score_features(F, taus=np.round(np.arange(0.0, 1.0001, 0.02), 2)):
+    """tuned validation MAP@5 for any feature matrix F, always scored the same way"""
+    global feat
+    old_feat = feat
+    feat = F                                              # step 1: use F as the features for a moment
+    try:
+        res = [identity_scores(g, v, 'max') for g, v in splits]       # step 2: similarities on every validation split
+        best, table = tune_tau(splits, res, taus, plot=False)         # step 3: best tau per species
+    finally:
+        feat = old_feat                                   # step 4: put the original features back
+    weighted = table['MAP@5 tuned'] * table['n_val (4 splits)']       # step 5: average over the two species,
+    pooled = float(weighted.sum() / table['n_val (4 splits)'].sum())  #         weighted by their number of queries
+    return pooled, best
+
+# features 1: centred (v1c): subtract the average training descriptor, then scale to length 1
+train_rows = [row_of[str(i)] for i in train['id']]
+mean_vector = feat_raw[train_rows].mean(0, keepdims=True)
+F_center = l2norm(feat_raw - mean_vector)
+# features 2: whitened (v2a): whiten the raw descriptors, then scale to length 1
+whitened, _ = whiten(feat_raw, PCA_DIM, WHITEN_REG, SEED)
+F_white = l2norm(whitened)
+# score both the same way and print the table
+score_center, taus_center = score_features(F_center)
+score_white, taus_white = score_features(F_white)
+cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
+print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
+
 # --- error analysis ---
 # TODO[Bhawna] (error analysis): the groupby tables below give MAP@5 by species, known/new and viewpoint; add 2-3 lines saying
 #   which group is weakest and why (for example leopards, rare viewpoints, single-image identities).
