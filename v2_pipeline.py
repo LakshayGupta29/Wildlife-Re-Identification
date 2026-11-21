@@ -313,6 +313,15 @@ for a in ['max', 'mean2']:
     agg_rows.append((a, sc, tb))
 print(pd.DataFrame(agg_rows, columns=['agg', 'validation MAP@5 (tuned)', 'best taus']))
 
+# --- finer look at the centroid weight around 0.5 ---
+w2_rows = []
+for w in [0.40, 0.45, 0.50, 0.55, 0.60]:
+    CENTROID_W_BACKUP, CENTROID_W = CENTROID_W, w
+    sc, tb = score_features(F_white)
+    CENTROID_W = CENTROID_W_BACKUP
+    w2_rows.append((w, sc, tb))
+print(pd.DataFrame(w2_rows, columns=['CENTROID_W', 'validation MAP@5 (tuned)', 'best taus']))
+
 # --- feature analysis: how many PCA directions are needed, and how the score depends on it ---
 from sklearn.decomposition import PCA
 def pca_variance_report(raw, thresholds=(0.90, 0.95, 0.99)):
