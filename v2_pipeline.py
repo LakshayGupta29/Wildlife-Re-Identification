@@ -287,6 +287,13 @@ score_center, taus_center = score_features(F_center)
 score_white, taus_white = score_features(F_white)
 cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
 print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
+w_rows = []
+for w in [0.0, 0.3, 0.5, 0.7]:
+    CENTROID_W_BACKUP, CENTROID_W = CENTROID_W, w
+    sc, tb = score_features(F_white)
+    CENTROID_W = CENTROID_W_BACKUP
+    w_rows.append((w, sc, tb))
+print(pd.DataFrame(w_rows, columns=['CENTROID_W', 'validation MAP@5 (tuned)', 'best taus']))
 
 # --- feature analysis: how many PCA directions are needed, and how the score depends on it ---
 from sklearn.decomposition import PCA
