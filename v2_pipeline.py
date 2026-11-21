@@ -3,6 +3,7 @@ import os, glob, numpy as np, pandas as pd
 import matplotlib
 if os.environ.get('HEADLESS'): matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from sklearn.decomposition import PCA
 pd.set_option('display.width', 140)
 SEED = 0
 rng = np.random.default_rng(SEED)
@@ -256,6 +257,29 @@ score_center, taus_center = score_features(F_center)
 score_white, taus_white = score_features(F_white)
 cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
 print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
+
+def pca_variance_report(raw, thresholds=(0.90, 0.95, 0.99)):
+    pca_all = PCA(random_state=SEED)
+    pca_all.fit(raw)
+    share = pca_all.explained_variance_ratio_
+    cum = np.cumsum(share)
+    plt.plot(np.arange(1, len(cum) + 1), cum)
+    plt.xlabel('number of PCA directions kept'); plt.ylabel('cumulative variance explained'); plt.show()
+    for q in thresholds:
+        k = int(np.searchsorted(cum, q)) + 1
+        print(f'{int(q * 100)}% of the variance needs', k, 'directions')
+    return cum
+cum = pca_variance_report(feat_raw)
+
+def dims_table(dims=(500, 1000, 2000)):
+    rows = []
+    for d in dims:
+        whitened, _ = whiten(feat_raw, d, WHITEN_REG, SEED)
+        F = l2norm(whitened)
+        score, best = score_features(F)
+        rows.append((d, score))
+    return pd.DataFrame(rows, columns=['PCA_DIM', 'validation MAP@5 (tuned)'])
+print(dims_table())
 
 vp, vs = predict(gal, val, best_tau, agg='max', with_scores=True)
 val['pred'] = vp
