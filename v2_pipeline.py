@@ -1,17 +1,25 @@
+"""Wildlife Re-ID, Version 2a (PCA-whitened features). Team: Spot On.
 
+ONE pipeline file. Sections run in pipeline order:
+  setup -> data exploration -> metric and validation split -> predictor
+  -> tau tuning, checks and error analysis -> final fit and submission file
+"""
 import os, glob, numpy as np, pandas as pd
 import matplotlib
 if os.environ.get('HEADLESS'): matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from sklearn.decomposition import PCA
 pd.set_option('display.width', 140)
 SEED = 0
 rng = np.random.default_rng(SEED)
 
+# ===== CONFIG (change between submissions; commit each change with the tag) =====
 FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.01        # added to every PCA variance (relative to the mean variance) before dividing
 RUN_NAME = 'v2a-whiten'  # shows up in the output file name
+# PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
+# WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
+# Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
 
 def find_data_dir():
     if os.environ.get('DATA_DIR'): return os.environ['DATA_DIR']
@@ -71,9 +79,14 @@ feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
 def X(df): return feat[[row_of[str(i)] for i in df['id']]]
 print(train.shape, test.shape, feat.shape)
 
+
 def explore(train, test):
+    """summary of the data, one small step at a time"""
+    # step 1: images and identities per species in train
     summary = train.groupby('species').agg(images=('id', 'size'), identities=('identity', 'nunique'))
+    # step 2: images per species in test
     summary['test images'] = test['species'].value_counts()
+    # step 3: how many images each identity has, and how many identities have only one image
     per_id = train.groupby('identity').size()
     only_one = per_id[per_id == 1].index
     single = train[train['identity'].isin(only_one)]
@@ -81,12 +94,15 @@ def explore(train, test):
     summary = summary.fillna(0).astype(int)
     print(summary)
     print('images per identity: min', per_id.min(), 'median', per_id.median(), 'max', per_id.max())
+    # step 4: how common each viewpoint is
     viewpoints = train['viewpoint'].fillna('missing')
     shares = viewpoints.value_counts(normalize=True).round(3)
     print('viewpoint shares:'); print(shares.head(6).to_string())
+    # step 5: histogram of images per identity
     per_id.hist(bins=40); plt.xlabel('train images per identity'); plt.ylabel('identities'); plt.show()
     return per_id
 per_id = explore(train, test)
+
 
 def map5(preds, truth):
     tot = 0.0
@@ -134,9 +150,9 @@ def identity_scores(gal, query, agg='max'):
         labs = gal['identity'].to_numpy()[gi]
         order = np.argsort(labs, kind='stable'); labs_s = labs[order]
         uniq, start = np.unique(labs_s, return_index=True)
-        S = Xq_all[qi] @ Xg_all[gi][order].T
+        S = Xq_all[qi] @ Xg_all[gi][order].T                      
         if agg == 'max':
-            best = np.maximum.reduceat(S, start, axis=1)
+            best = np.maximum.reduceat(S, start, axis=1)          
         elif agg == 'mean2':
             ends = np.append(start[1:], S.shape[1]); cols = []
             for s0, e0 in zip(start, ends):
@@ -173,6 +189,7 @@ assert val[val.truth != 'new_individual']['identity'].isin(gal['identity']).all(
 assert map5([['A','B']], ['A']) == 1.0 and abs(map5([['B','A']], ['A']) - 0.5) < 1e-9 and map5([['B','C']], ['A']) == 0.0
 print('checks passed')
 
+# --- experiment: max vs mean of two best images ---
 rows = []
 for agg in ['max', 'mean2']:
     res_v = identity_scores(gal, val, agg)
@@ -180,18 +197,25 @@ for agg in ['max', 'mean2']:
         rows.append((agg, t, map5(rank_top5(res_v, len(val), t), val['truth'].tolist())))
 print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau', columns='agg', values='val MAP@5').round(4))
 
+# --- tune tau per species, pooled over several validation splits ---
 def map5_for_species(rs, v, sp, t):
+    """validation MAP@5 for the queries of one species, if new_individual gets the score t for that species"""
+    # step 1: which validation queries belong to this species, and what their true answers are
     rows_of_species = np.where(v['species'].to_numpy() == sp)[0]
     truths = [v['truth'].iloc[i] for i in rows_of_species]
+    # step 2: tau is t for this species and 0 for the other one (the other species is ignored here anyway)
     tau_for_species = {s: (t if s == sp else 0.0) for s in rs}
+    # step 3: top-5 predictions for all queries, then keep only the ones of this species
     all_preds = rank_top5(rs, len(v), tau_for_species)
     preds = [all_preds[i] for i in rows_of_species]
+    # step 4: score them
     return map5(preds, truths)
 
 def tune_tau(splits, res_all, taus, plot=True):
+    """pick tau per species: the tau with the best validation MAP@5 pooled over all splits"""
     best, rows = {}, []
     for sp in sorted(train['species'].unique()):
-        total = np.zeros(len(taus))
+        total = np.zeros(len(taus))      # sum of (MAP@5 x number of queries) for every tau
         n_queries = 0
         for (g, v), rs in zip(splits, res_all):
             n_split = int((v['species'] == sp).sum())
@@ -199,8 +223,8 @@ def tune_tau(splits, res_all, taus, plot=True):
                 score = map5_for_species(rs, v, sp, t)
                 total[a] += score * n_split
             n_queries += n_split
-        curve = total / n_queries
-        j = curve.argmax()
+        curve = total / n_queries        # average MAP@5 for every tau
+        j = curve.argmax()               # index of the best tau
         best[sp] = float(taus[j])
         if j == 0 or j == len(taus) - 1:
             print('WARNING: best tau for', sp, 'is at the edge of the grid')
@@ -211,12 +235,11 @@ def tune_tau(splits, res_all, taus, plot=True):
     table = pd.DataFrame(rows, columns=['species', 'n_val (4 splits)', 'MAP@5 tau=0', 'MAP@5 tuned', 'best tau'])
     return best, table
 
-taus = np.round(np.arange(0.0, 1.0001, 0.01), 2)
+taus = np.round(np.arange(0.0, 1.0001, 0.01), 2)        # whitened similarities are small (best tau ~0.1), so a fine grid
 splits = [make_split(train, seed=sd) for sd in range(4)]
-res_all = [identity_scores(g, v, 'max') for g, v in splits]
+res_all = [identity_scores(g, v, 'max') for g, v in splits]   # similarities computed once, reused for every tau
 best_tau, tau_table = tune_tau(splits, res_all, taus)
 print(tau_table)
-
 
 # --- extremes of tau ---
 res_val = identity_scores(gal, val, 'max')
@@ -258,13 +281,19 @@ score_white, taus_white = score_features(F_white)
 cmp_rows = [('centred (v1c)', score_center, taus_center), ('whitened (v2a)', score_white, taus_white)]
 print(pd.DataFrame(cmp_rows, columns=['features', 'validation MAP@5 (tuned)', 'best taus']))
 
+# --- feature analysis: how many PCA directions are needed, and how the score depends on it ---
+from sklearn.decomposition import PCA
 def pca_variance_report(raw, thresholds=(0.90, 0.95, 0.99)):
+    # step 1: fit PCA with all directions and take the share of variance of each direction
     pca_all = PCA(random_state=SEED)
     pca_all.fit(raw)
     share = pca_all.explained_variance_ratio_
+    # step 2: running total: how much variance the first k directions cover together
     cum = np.cumsum(share)
+    # step 3: plot the running total
     plt.plot(np.arange(1, len(cum) + 1), cum)
     plt.xlabel('number of PCA directions kept'); plt.ylabel('cumulative variance explained'); plt.show()
+    # step 4: how many directions are needed to reach 90%, 95% and 99%
     for q in thresholds:
         k = int(np.searchsorted(cum, q)) + 1
         print(f'{int(q * 100)}% of the variance needs', k, 'directions')
@@ -272,15 +301,17 @@ def pca_variance_report(raw, thresholds=(0.90, 0.95, 0.99)):
 cum = pca_variance_report(feat_raw)
 
 def dims_table(dims=(500, 1000, 2000)):
+    """validation score when only the first d PCA directions are kept"""
     rows = []
     for d in dims:
-        whitened, _ = whiten(feat_raw, d, WHITEN_REG, SEED)
-        F = l2norm(whitened)
-        score, best = score_features(F)
+        whitened, _ = whiten(feat_raw, d, WHITEN_REG, SEED)    # whiten with d directions
+        F = l2norm(whitened)                                   # scale to length 1
+        score, best = score_features(F)                        # score it like every other feature set
         rows.append((d, score))
     return pd.DataFrame(rows, columns=['PCA_DIM', 'validation MAP@5 (tuned)'])
 print(dims_table())
 
+# --- error analysis ---
 vp, vs = predict(gal, val, best_tau, agg='max', with_scores=True)
 val['pred'] = vp
 def one(p, y):
@@ -290,19 +321,22 @@ def one(p, y):
 val['ap'] = [one(p, y) for p, y in zip(val['pred'], val['truth'])]
 val['kind'] = np.where(val['truth'] == 'new_individual', 'new', 'known')
 def group_table(val, key):
+    """average MAP@5 and number of queries for every group in key (e.g. every species)"""
     t = val.groupby(key)['ap'].agg(['mean', 'size'])
     return t.sort_values('size', ascending=False).round(3)
 
 def error_report(val, min_size=20):
+    """MAP@5 by species, known/new and viewpoint, and the weakest group (with at least min_size examples) in each"""
     print('overall val MAP@5:', round(val['ap'].mean(), 4))
     groups = [('species', val['species']), ('known / new', val['kind']), ('viewpoint', val['viewpoint'].fillna('missing'))]
     for name, key in groups:
         t = group_table(val, key)
         print(t, '\n')
-        big = t[t['size'] >= min_size]
+        big = t[t['size'] >= min_size]            # ignore groups with very few examples, their numbers are noisy
         weakest = big['mean'].idxmin()
         print(f'weakest {name} (at least {min_size} examples):', weakest, round(big['mean'].min(), 3), '\n')
 error_report(val)
+
 # ===== final fit and submission file =====
 # --- final fit on all training data and submission file ---
 test_pred = predict(train, test, best_tau, agg='max')
