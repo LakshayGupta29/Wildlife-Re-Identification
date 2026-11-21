@@ -16,7 +16,8 @@ rng = np.random.default_rng(SEED)
 FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.01        # added to every PCA variance (relative to the mean variance) before dividing
-RUN_NAME = 'v2a-whiten'  # shows up in the output file name
+CENTROID_W = 0.5
+RUN_NAME = 'v2b-centroid'  # shows up in the output file name
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
 # Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
