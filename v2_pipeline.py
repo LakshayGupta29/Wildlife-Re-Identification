@@ -44,14 +44,39 @@ row_of = {i: r for r, i in enumerate(ids[id_col].astype(str))}   # image id -> r
 assert len(row_of) == len(feat)
 feat_raw = feat.copy()   # original descriptors, kept for the comparison tables below
 
+def whiten(feat, n_components, reg, seed=0):
+    """PCA whitening, one small step per line"""
+    from sklearn.decomposition import PCA
+    # step 1: learn the PCA directions from the descriptors (no labels are used)
+    pca = PCA(n_components=n_components, random_state=seed)
+    pca.fit(feat)
+    # step 2: write every descriptor in terms of those directions (2152 numbers -> n_components numbers)
+    projected = pca.transform(feat)
+    # step 3: how much the descriptors vary along each direction
+    variance = pca.explained_variance_
+    # step 4: add a small number to every variance, so directions with almost no variation are not blown up
+    small_extra = reg * variance.mean()
+    # step 5: standard deviation of each direction
+    std = np.sqrt(variance + small_extra)
+    # step 6: divide each direction by its standard deviation, so every direction has about the same size (whitening)
+    whitened = projected / std
+    return whitened.astype(np.float32), pca
+
+def check_whitened(z, pca):
+    """sanity checks printed in the log"""
+    # check 1: no broken numbers
+    assert np.isfinite(z).all(), 'whitened features contain NaN or inf'
+    # check 2: shape and how much of the total variation the kept directions cover
+    kept = pca.explained_variance_ratio_.sum()
+    print('whitened shape', z.shape, '| variance kept by these directions:', round(float(kept), 4))
+    # check 3: after whitening every direction should have variance close to 1
+    first = z[:, 0].var()
+    last = z[:, -1].var()
+    print('variance of first / last direction after whitening:', round(float(first), 3), '/', round(float(last), 3))
+
 if FEATURE_MODE == 'pca_whiten':
-    # TODO[Varun] (whitening): PCA whitening. Steps:
-    #   1. fit sklearn PCA(n_components=PCA_DIM) on ALL train and test descriptors (unlabelled, so no label leakage)
-    #   2. project every descriptor with pca.transform
-    #   3. divide each component by sqrt(explained_variance_ + WHITEN_REG * explained_variance_.mean())
-    #      so that every direction has about unit variance (this is the "whitening" step)
-    #   4. cast back to float32; the L2 normalisation below then turns dot products into cosine similarity
-    raise NotImplementedError('TODO[Varun]: implement PCA whitening')
+    feat, pca = whiten(feat, PCA_DIM, WHITEN_REG, SEED)
+    check_whitened(feat, pca)
 if FEATURE_MODE == 'center':
     feat = feat - feat[[row_of[str(i)] for i in train['id']]].mean(0, keepdims=True)   # subtract the mean training vector
 # L2-normalise so that dot product = cosine similarity
