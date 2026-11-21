@@ -73,18 +73,22 @@ feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
 def X(df): return feat[[row_of[str(i)] for i in df['id']]]
 print(train.shape, test.shape, feat.shape)
 
-
-print(train.groupby('species')['identity'].nunique().rename('identities'))
-print(test['species'].value_counts().rename('test images'))
-per_id = train.groupby('identity').size()
-print('images per identity: min', per_id.min(), 'median', per_id.median(), 'max', per_id.max())
-print('identities with 1 image:', (per_id == 1).sum(), 'of', len(per_id))
-print(train['viewpoint'].value_counts(dropna=False).head(12))
-per_id.hist(bins=40); plt.xlabel('train images per identity'); plt.ylabel('identities'); plt.show()
-# TODO[Bhawna] (data exploration): add 3-4 lines of notes under this plot: class balance per species, share of identities
-#   with a single image, most common viewpoints, and why single-image identities make the task hard.
-# TODO[Bhawna] (feature analysis): fit PCA on the descriptors, plot the cumulative explained variance against the number of
-#   components, then add a small table "directions kept (500, 1000, 2000, all) vs validation MAP@5" (change PCA_DIM and rerun).
+def explore(train, test):
+    summary = train.groupby('species').agg(images=('id', 'size'), identities=('identity', 'nunique'))
+    summary['test images'] = test['species'].value_counts()
+    per_id = train.groupby('identity').size()
+    only_one = per_id[per_id == 1].index
+    single = train[train['identity'].isin(only_one)]
+    summary['single-image identities'] = single.groupby('species')['identity'].nunique()
+    summary = summary.fillna(0).astype(int)
+    print(summary)
+    print('images per identity: min', per_id.min(), 'median', per_id.median(), 'max', per_id.max())
+    viewpoints = train['viewpoint'].fillna('missing')
+    shares = viewpoints.value_counts(normalize=True).round(3)
+    print('viewpoint shares:'); print(shares.head(6).to_string())
+    per_id.hist(bins=40); plt.xlabel('train images per identity'); plt.ylabel('identities'); plt.show()
+    return per_id
+per_id = explore(train, test)
 
 def map5(preds, truth):
     tot = 0.0
