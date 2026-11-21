@@ -298,6 +298,14 @@ for w in [0.0, 0.3, 0.5, 0.7]:
     w_rows.append((w, sc, tb))
 print(pd.DataFrame(w_rows, columns=['CENTROID_W', 'validation MAP@5 (tuned)', 'best taus']))
 
+# --- effect of the whitening strength WHITEN_REG (CENTROID_W as set in the config) ---
+reg_rows = []
+for r in [0.003, 0.01, 0.03, 0.1]:
+    whitened_r, _ = whiten(feat_raw, PCA_DIM, r, SEED)
+    sc, tb = score_features(l2norm(whitened_r))
+    reg_rows.append((r, sc, tb))
+print(pd.DataFrame(reg_rows, columns=['WHITEN_REG', 'validation MAP@5 (tuned)', 'best taus']))
+
 # --- feature analysis: how many PCA directions are needed, and how the score depends on it ---
 from sklearn.decomposition import PCA
 def pca_variance_report(raw, thresholds=(0.90, 0.95, 0.99)):
