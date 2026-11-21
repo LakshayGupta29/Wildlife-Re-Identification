@@ -78,7 +78,7 @@ def make_split(train, seed=SEED):
             keep = r.choice(rows, size=min(NEW_MAX_IMGS, len(rows)), replace=False)
             for i in keep:
                 val_idx.append(i); val_label.append('new_individual')
-            drop_idx += [i for i in rows if i not in set(keep)]   
+            drop_idx += [i for i in rows if i not in set(keep)]   # remaining images of a new identity stay out of the gallery
         for ident in idents[n_new:]:
             rows = g.index[g['identity'] == ident].to_numpy()
             if len(rows) >= 2 and r.random() < KNOWN_FRAC:
