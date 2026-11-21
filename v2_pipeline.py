@@ -262,13 +262,13 @@ def l2norm(a):
     lengths = np.linalg.norm(a, axis=1, keepdims=True)
     return a / (lengths + 1e-12)
 
-def score_features(F, taus=np.round(np.arange(0.0, 1.0001, 0.02), 2)):
+def score_features(F, taus=np.round(np.arange(0.0, 1.0001, 0.02), 2), agg = 'max'):
     """tuned validation MAP@5 for any feature matrix F, always scored the same way"""
     global feat
     old_feat = feat
     feat = F                                              # step 1: use F as the features for a moment
     try:
-        res = [identity_scores(g, v, 'max') for g, v in splits]       # step 2: similarities on every validation split
+        res = [identity_scores(g, v, agg) for g, v in splits]       # step 2: similarities on every validation split
         best, table = tune_tau(splits, res, taus, plot=False)         # step 3: best tau per species
     finally:
         feat = old_feat                                   # step 4: put the original features back
@@ -305,6 +305,13 @@ for r in [0.003, 0.01, 0.03, 0.1]:
     sc, tb = score_features(l2norm(whitened_r))
     reg_rows.append((r, sc, tb))
 print(pd.DataFrame(reg_rows, columns=['WHITEN_REG', 'validation MAP@5 (tuned)', 'best taus']))
+
+# --- effect of how the images of one identity are combined (CENTROID_W as set in the config) ---
+agg_rows = []
+for a in ['max', 'mean2']:
+    sc, tb = score_features(F_white, agg=a)
+    agg_rows.append((a, sc, tb))
+print(pd.DataFrame(agg_rows, columns=['agg', 'validation MAP@5 (tuned)', 'best taus']))
 
 # --- feature analysis: how many PCA directions are needed, and how the score depends on it ---
 from sklearn.decomposition import PCA
