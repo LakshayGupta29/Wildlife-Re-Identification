@@ -1,15 +1,4 @@
-"""Wildlife Re-ID, Version 2a (whitened features). Team: Spot On.
 
-Each TODO marker names the owner. Fill your part, test it, and commit it from your own account.
-  TODO[Varun]    PCA whitening of the features
-  TODO[Lakshay]  config wiring and the finer tau grid (whitened similarities are much smaller than raw cosines)
-  TODO[Himanshu] validation checks and the before/after comparison table; Kaggle notebook and submission
-  TODO[Bhawna]   data exploration notes, PCA variance plot, directions-kept table, error analysis notes
-
-ONE pipeline file. Sections run in pipeline order:
-  setup -> data exploration -> metric and validation split -> predictor
-  -> tau tuning, checks and error analysis -> final fit and submission file
-"""
 import os, glob, numpy as np, pandas as pd
 import matplotlib
 if os.environ.get('HEADLESS'): matplotlib.use('Agg')
@@ -182,7 +171,6 @@ assert val[val.truth != 'new_individual']['identity'].isin(gal['identity']).all(
 assert map5([['A','B']], ['A']) == 1.0 and abs(map5([['B','A']], ['A']) - 0.5) < 1e-9 and map5([['B','C']], ['A']) == 0.0
 print('checks passed')
 
-# --- experiment: max vs mean of two best images ---
 rows = []
 for agg in ['max', 'mean2']:
     res_v = identity_scores(gal, val, agg)
@@ -190,25 +178,43 @@ for agg in ['max', 'mean2']:
         rows.append((agg, t, map5(rank_top5(res_v, len(val), t), val['truth'].tolist())))
 print(pd.DataFrame(rows, columns=['agg', 'tau', 'val MAP@5']).pivot(index='tau', columns='agg', values='val MAP@5').round(4))
 
-# --- tune tau per species, pooled over several validation splits ---
-taus = np.round(np.arange(0.0, 1.0001, 0.02), 2)
-# TODO[Lakshay] (tau grid): whitened similarities are small (best tau is around 0.1, not 0.44), so a step of 0.02 is coarse.
-#   Use a finer grid, for example np.arange(0.0, 1.0001, 0.01), and print a warning if a best tau lies at the edge of the grid.
+def map5_for_species(rs, v, sp, t):
+    rows_of_species = np.where(v['species'].to_numpy() == sp)[0]
+    truths = [v['truth'].iloc[i] for i in rows_of_species]
+    tau_for_species = {s: (t if s == sp else 0.0) for s in rs}
+    all_preds = rank_top5(rs, len(v), tau_for_species)
+    preds = [all_preds[i] for i in rows_of_species]
+    return map5(preds, truths)
+
+def tune_tau(splits, res_all, taus, plot=True):
+    best, rows = {}, []
+    for sp in sorted(train['species'].unique()):
+        total = np.zeros(len(taus))
+        n_queries = 0
+        for (g, v), rs in zip(splits, res_all):
+            n_split = int((v['species'] == sp).sum())
+            for a, t in enumerate(taus):
+                score = map5_for_species(rs, v, sp, t)
+                total[a] += score * n_split
+            n_queries += n_split
+        curve = total / n_queries
+        j = curve.argmax()
+        best[sp] = float(taus[j])
+        if j == 0 or j == len(taus) - 1:
+            print('WARNING: best tau for', sp, 'is at the edge of the grid')
+        rows.append((sp, n_queries, curve[0], curve[j], taus[j]))
+        if plot: plt.plot(taus, curve, label=sp)
+    if plot:
+        plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5 (4 splits)'); plt.legend(); plt.show()
+    table = pd.DataFrame(rows, columns=['species', 'n_val (4 splits)', 'MAP@5 tau=0', 'MAP@5 tuned', 'best tau'])
+    return best, table
+
+taus = np.round(np.arange(0.0, 1.0001, 0.01), 2)
 splits = [make_split(train, seed=sd) for sd in range(4)]
-res_all = [identity_scores(g, v, 'max') for g, v in splits]   # similarities computed once, reused for every tau
-best_tau, rows = {}, []
-for sp in sorted(train['species'].unique()):
-    curve = np.zeros(len(taus)); n_sp = 0
-    for (g, v), rs in zip(splits, res_all):
-        idx = np.where(v['species'].to_numpy() == sp)[0]; truth_sp = [v['truth'].iloc[i] for i in idx]; n_sp += len(idx)
-        for a, t in enumerate(taus):
-            preds = rank_top5(rs, len(v), {s: (t if s == sp else 0.0) for s in rs})
-            curve[a] += map5([preds[i] for i in idx], truth_sp) * len(idx)
-    curve /= n_sp; j = curve.argmax(); best_tau[sp] = float(taus[j])
-    rows.append((sp, n_sp, curve[0], curve[j], taus[j]))
-    plt.plot(taus, curve, label=sp)
-plt.xlabel('tau (score given to new_individual)'); plt.ylabel('val MAP@5 (4 splits)'); plt.legend(); plt.show()
-print(pd.DataFrame(rows, columns=['species', 'n_val (4 splits)', 'MAP@5 tau=0', 'MAP@5 tuned', 'best tau']))
+res_all = [identity_scores(g, v, 'max') for g, v in splits]
+best_tau, tau_table = tune_tau(splits, res_all, taus)
+print(tau_table)
+
 
 # --- extremes of tau ---
 res_val = identity_scores(gal, val, 'max')
