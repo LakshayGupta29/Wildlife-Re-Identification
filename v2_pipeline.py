@@ -1,4 +1,4 @@
-"""Wildlife Re-ID, Version 2b (PCA-whitened features + identity centroids). Team: Spot On.
+"""Wildlife Re-ID, Version 2c (tuned whitening strength). Team: Spot On.
 
 ONE pipeline file. Sections run in pipeline order:
   setup -> data exploration -> metric and validation split -> predictor
@@ -15,9 +15,9 @@ rng = np.random.default_rng(SEED)
 # ===== CONFIG (change between submissions; commit each change with the tag) =====
 FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
-WHITEN_REG = 0.01        # added to every PCA variance (relative to the mean variance) before dividing
+WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v2b-centroid'  # shows up in the output file name
+RUN_NAME = 'v2c-tune'  # shows up in the output file name
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
 # Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
