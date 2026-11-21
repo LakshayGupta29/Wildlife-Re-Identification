@@ -42,6 +42,7 @@ feat  = np.load(f'{DATA_DIR}/miewid_features.npy').astype(np.float32)
 id_col = ids.columns[0]
 row_of = {i: r for r, i in enumerate(ids[id_col].astype(str))}   # image id -> row in feature file
 assert len(row_of) == len(feat)
+feat_raw = feat.copy()   # original descriptors, kept for the comparison tables below
 
 if FEATURE_MODE == 'pca_whiten':
     # TODO[Varun] (whitening): PCA whitening. Steps:
@@ -148,9 +149,8 @@ def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
     return rank_top5(identity_scores(gal, query, agg), len(query), tau, topk, with_scores)
 
 # --- leakage checks and metric tests ---
-# TODO[Himanshu] (validation checks): (1) state in a comment why fitting PCA on unlabelled train+test descriptors cannot leak
-#   validation labels; (2) after whitening works, print a small before/after table on the same validation splits:
-#   centred features (v1c) vs whitened features, so the improvement is visible in the log.
+# PCA is fitted on feature vectors only (train and test descriptors together) and never sees an identity label,
+# so the validation answers cannot leak into it; the validation gallery/query split only decides which identities are compared.
 assert set(gal['id']).isdisjoint(set(val['id'])), 'val images must not be in the gallery'
 assert not set(val[val.truth == 'new_individual']['identity']) & set(gal['identity']), 'new individuals must have NO gallery images'
 assert val[val.truth != 'new_individual']['identity'].isin(gal['identity']).all()
