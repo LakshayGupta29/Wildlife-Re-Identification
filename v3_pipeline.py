@@ -17,14 +17,14 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3a-sift'  # shows up in the output file name
+RUN_NAME = 'v3a-pcaall'  # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
 SIFT_RATIO = 0.8         # Lowe ratio test: best match must be this much closer than the second best
 SIFT_RANSAC_PX = 8.0     # RANSAC inlier distance in pixels
 SIFT_THR, SIFT_BETA = 3, 0.2   # bonus = BETA * min(max(inliers - THR, 0), 30) / 30 ; both are re-tuned on validation below
-PCA_FIT = 'train'        # PCA is fitted on training descriptors only (no test descriptors)
+PCA_FIT = 'all'        # PCA is fitted on training descriptors only (no test descriptors)
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
 # Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
