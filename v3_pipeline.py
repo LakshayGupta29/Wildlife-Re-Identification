@@ -17,7 +17,14 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v2c-tune'  # shows up in the output file name
+RUN_NAME = 'v3a-sift'  # shows up in the output file name
+# --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
+SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
+SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
+SIFT_RATIO = 0.8         # Lowe ratio test: best match must be this much closer than the second best
+SIFT_RANSAC_PX = 8.0     # RANSAC inlier distance in pixels
+SIFT_THR, SIFT_BETA = 3, 0.2   # bonus = BETA * min(max(inliers - THR, 0), 30) / 30 ; both are re-tuned on validation below
+PCA_FIT = 'train'        # PCA is fitted on training descriptors only (no test descriptors)
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
 # Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
@@ -39,13 +46,14 @@ id_col = ids.columns[0]
 row_of = {i: r for r, i in enumerate(ids[id_col].astype(str))}   # image id -> row in feature file
 assert len(row_of) == len(feat)
 feat_raw = feat.copy()   # original descriptors, kept for the comparison tables below
+TRAIN_ROWS = np.array([row_of[str(i)] for i in train['id']])   # rows of the training images in the feature file
 
 def whiten(feat, n_components, reg, seed=0):
     """PCA whitening, one small step per line"""
     from sklearn.decomposition import PCA
     # step 1: learn the PCA directions from the descriptors (no labels are used)
     pca = PCA(n_components=n_components, random_state=seed)
-    pca.fit(feat)
+    pca.fit(feat[TRAIN_ROWS] if PCA_FIT == 'train' else feat)    
     # step 2: write every descriptor in terms of those directions (2152 numbers -> n_components numbers)
     projected = pca.transform(feat)
     # step 3: how much the descriptors vary along each direction
@@ -182,6 +190,28 @@ def rank_top5(res, n_queries, tau, topk=5, with_scores=False):
         for a, q in enumerate(qi):
             out[q] = [names[j] for j in top[a]]; sc[q] = [float(cand[a, j]) for j in top[a]]
     return (out, sc) if with_scores else out
+
+# --- [Bhawna] loader for the provided SIFT keypoints ---
+def load_sift(data_dir):
+    """returns two dicts: image id -> descriptors (n x 128, uint8) and image id -> keypoint positions (n x 2)"""
+    desc, xy = {}, {}
+    # case 1: bundle files with arrays desc, xy, off (start of every image) and ids
+    for path in sorted(glob.glob(f'{data_dir}/**/sift*.npz', recursive=True)):
+        z = np.load(path, allow_pickle=True)
+        if not {'desc', 'xy', 'off', 'ids'} <= set(z.files): continue
+        d, p, off, names = z['desc'], z['xy'], z['off'], z['ids']
+        for i, name in enumerate(names):
+            desc[str(name)] = d[off[i]:off[i + 1]]; xy[str(name)] = p[off[i]:off[i + 1]]
+    # case 2: one small file per image, <id>_desc.npy and <id>_xy.npy
+    for path in glob.glob(f'{data_dir}/**/*_desc.npy', recursive=True):
+        name = os.path.basename(path)[:-len('_desc.npy')]
+        desc[name] = np.load(path); xy[name] = np.load(path.replace('_desc.npy', '_xy.npy'))
+    return desc, xy
+
+SIFT_DESC, SIFT_XY = load_sift(DATA_DIR)
+n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
+print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
+      int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
 
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
