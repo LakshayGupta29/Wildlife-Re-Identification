@@ -24,7 +24,7 @@ SIFT_M = 3               # images per candidate identity that are matched agains
 SIFT_RATIO = 0.8         # Lowe ratio test: best match must be this much closer than the second best
 SIFT_RANSAC_PX = 8.0     # RANSAC inlier distance in pixels
 SIFT_THR, SIFT_BETA = 3, 0.2   # bonus = BETA * min(max(inliers - THR, 0), 30) / 30 ; both are re-tuned on validation below
-PCA_FIT = 'all'        # PCA is fitted on training descriptors only (no test descriptors)
+PCA_FIT = 'all'          # PCA is fitted on train and test descriptors together (as in v2c); no labels are used
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
 # Both are used only in the whitening block below; the 'config:' line at the end of the file prints them.
@@ -501,7 +501,7 @@ def pooled_score(res_list, taus_grid):
 
 coarse = np.round(np.arange(0.0, 1.5001, 0.03), 2)
 base_score, _ = pooled_score(res_plain, coarse)
-print('no SIFT bonus (v2c-like, PCA on train only):', round(base_score, 4))
+print('no SIFT bonus (v2c-like, PCA on train and test descriptors):', round(base_score, 4))
 grid_rows = []
 for thr in [2, 3, 4]:
     for beta in [0.1, 0.2, 0.3, 0.4]:
