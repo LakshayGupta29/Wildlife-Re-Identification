@@ -213,6 +213,38 @@ n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
 
+# --- [Varun] match two images: ratio test + mutual check + RANSAC ---
+import cv2
+SIFT_CACHE = {}
+def match_pair(q_id, g_id):
+    """number of RANSAC-consistent keypoint matches between two images (0 if something is missing)"""
+    key = (q_id, g_id)
+    if key in SIFT_CACHE: return SIFT_CACHE[key]
+    inliers = 0
+    dq, dg = SIFT_DESC.get(q_id), SIFT_DESC.get(g_id)
+    if dq is not None and dg is not None and len(dq) >= 5 and len(dg) >= 5:
+        # step 1: scale every descriptor to length 1, so a dot product is a cosine
+        a = dq.astype(np.float32); a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-9
+        b = dg.astype(np.float32); b /= np.linalg.norm(b, axis=1, keepdims=True) + 1e-9
+        sim = a @ b.T                                         # query keypoints x gallery keypoints
+        # step 2: for every query keypoint, its two most similar gallery keypoints
+        two = np.argpartition(-sim, 1, axis=1)[:, :2]
+        s2 = np.take_along_axis(sim, two, 1)
+        o = np.argsort(-s2, 1); s2 = np.take_along_axis(s2, o, 1); two = np.take_along_axis(two, o, 1)
+        # step 3: ratio test on the distances (distance between unit vectors = sqrt(2 - 2 cos))
+        d1 = np.sqrt(np.maximum(2 - 2 * s2[:, 0], 0)); d2 = np.sqrt(np.maximum(2 - 2 * s2[:, 1], 0))
+        ratio_ok = d1 < SIFT_RATIO * d2
+        # step 4: mutual check: the gallery keypoint must also prefer this query keypoint
+        mutual = sim.argmax(0)[two[:, 0]] == np.arange(len(a))
+        keep = np.where(ratio_ok & mutual)[0]
+        # step 5: RANSAC: how many of the matches agree on one shift/rotation/scale between the two images
+        if len(keep) >= 4:
+            p = SIFT_XY[q_id][keep].astype(np.float32); r = SIFT_XY[g_id][two[keep, 0]].astype(np.float32)
+            _, mask = cv2.estimateAffinePartial2D(p, r, method=cv2.RANSAC, ransacReprojThreshold=SIFT_RANSAC_PX, maxIters=500)
+            inliers = int(mask.sum()) if mask is not None else 0
+    SIFT_CACHE[key] = inliers
+    return inliers
+
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
 def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
