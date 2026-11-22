@@ -263,6 +263,28 @@ def with_bonus(res, inl, beta, thr):
     """same structure as res, with beta * bonus added to the score of every checked identity"""
     return {sp: (qi, uniq, best + beta * bonus_form(inl[sp], thr)) for sp, (qi, uniq, best) in res.items()}
 
+# [Himanshu] v3a: wrote sift_inliers, tuned the bonus on validation, and re-did the final fit with the bonus
+# --- [Himanshu] inlier matrix for all queries, bonus, and tuning ---
+def sift_inliers(gal, query, res, k=None, m=None):
+    """for every species: matrix (queries x identities) with the best inlier count among the checked images (0 = not checked)"""
+    k = SIFT_K if k is None else k; m = SIFT_M if m is None else m
+    out = {}
+    for sp, (qi, uniq, best) in res.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]
+        labs = gal['identity'].to_numpy()[gi]
+        order = np.argsort(labs, kind='stable'); labs_s = labs[order]
+        _, start = np.unique(labs_s, return_index=True); ends = np.append(start[1:], len(labs_s))
+        g_ids = gal['id'].astype(str).to_numpy()[gi][order]
+        q_ids = query['id'].astype(str).to_numpy()[qi]
+        sim = X(query.iloc[qi]) @ X(gal.iloc[gi[order]]).T
+        inl = np.zeros(best.shape, dtype=np.float32)
+        for a in range(len(qi)):
+            for j, cols in pick_pairs(best[a], sim[a], start, ends, k, m):
+                inl[a, j] = max(match_pair(q_ids[a], g_ids[c]) for c in cols)
+        out[sp] = inl
+    return out
+
+
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
 def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
@@ -458,13 +480,55 @@ def error_report(val, min_size=20):
         print(f'weakest {name} (at least {min_size} examples):', weakest, round(big['mean'].min(), 3), '\n')
 error_report(val)
 
+# ===== v3a: tune the SIFT bonus on the validation splits =====
+import time
+t0 = time.time()
+res_plain = res_all                                    # global-score results of the 4 splits (no SIFT)
+inl_all = [sift_inliers(g, v, r) for (g, v), r in zip(splits, res_plain)]
+print('SIFT inliers computed for 4 validation splits in', round(time.time() - t0), 's | pairs matched:', len(SIFT_CACHE))
+
+def pooled_score(res_list, taus_grid):
+    best, table = tune_tau(splits, res_list, taus_grid, plot=False)
+    w = table['MAP@5 tuned'] * table['n_val (4 splits)']
+    return float(w.sum() / table['n_val (4 splits)'].sum()), best
+
+coarse = np.round(np.arange(0.0, 1.5001, 0.03), 2)
+base_score, _ = pooled_score(res_plain, coarse)
+print('no SIFT bonus (v2c-like, PCA on train only):', round(base_score, 4))
+grid_rows = []
+for thr in [2, 3, 4]:
+    for beta in [0.1, 0.2, 0.3, 0.4]:
+        sc, bt = pooled_score([with_bonus(r, i, beta, thr) for r, i in zip(res_plain, inl_all)], coarse)
+        grid_rows.append((thr, beta, round(sc, 4)))
+grid = pd.DataFrame(grid_rows, columns=['THR', 'BETA', 'val MAP@5'])
+print(grid.pivot(index='THR', columns='BETA', values='val MAP@5'))
+top = grid.sort_values('val MAP@5', ascending=False).iloc[0]
+SIFT_THR, SIFT_BETA = int(top['THR']), float(top['BETA'])
+print('chosen SIFT_THR, SIFT_BETA =', SIFT_THR, SIFT_BETA)
+
+res_sift = [with_bonus(r, i, SIFT_BETA, SIFT_THR) for r, i in zip(res_plain, inl_all)]
+taus3 = np.round(np.arange(0.0, 1.5001, 0.01), 2)
+best_tau3, tau_table3 = tune_tau(splits, res_sift, taus3)
+print(tau_table3)
+
+# --- error analysis with the SIFT bonus (split 0) ---
+res_v0 = res_sift[0]
+vp3 = rank_top5(res_v0, len(val), best_tau3)
+val['pred'] = vp3
+val['ap'] = [one(p, y) for p, y in zip(val['pred'], val['truth'])]
+error_report(val)
+
 # ===== final fit and submission file =====
 # --- final fit on all training data and submission file ---
-test_pred = predict(train, test, best_tau, agg='max')
+res_test = identity_scores(train, test, 'max')
+t0 = time.time()
+inl_test = sift_inliers(train, test, res_test)
+print('SIFT inliers for the test queries in', round(time.time() - t0), 's')
+test_pred = rank_top5(with_bonus(res_test, inl_test, SIFT_BETA, SIFT_THR), len(test), best_tau3)
 sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
 # format checks from the problem statement
 assert len(sub) == len(test) and sub['id'].is_unique
 assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
 out = '/kaggle/working/submission.csv' if os.path.isdir('/kaggle/working') else 'submission.csv'
-print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG) if FEATURE_MODE == 'pca_whiten' else '-')
+print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG), 'PCA_FIT', PCA_FIT, 'SIFT', (SIFT_K, SIFT_M, SIFT_THR, SIFT_BETA))
 sub.to_csv(out, index=False); print('wrote', out, sub.shape); print(sub.head())
