@@ -197,6 +197,7 @@ def load_sift(data_dir):
     desc, xy = {}, {}
     # case 1: bundle files with arrays desc, xy, off (start of every image) and ids
     for path in sorted(glob.glob(f'{data_dir}/**/sift*.npz', recursive=True)):
+        if not os.path.isfile(path): continue   # on Kaggle, sift_features_*.npz are folders of per-image files (case 2 below)
         z = np.load(path, allow_pickle=True)
         if not {'desc', 'xy', 'off', 'ids'} <= set(z.files): continue
         d, p, off, names = z['desc'], z['xy'], z['off'], z['ids']
