@@ -245,6 +245,24 @@ def match_pair(q_id, g_id):
     SIFT_CACHE[key] = inliers
     return inliers
 
+# --- [Lakshay] which pairs get matched for one query ---
+def pick_pairs(best_row, sim_row, start, ends, k, m):
+    """best_row: score of every identity; sim_row: cosine to every gallery image (grouped by identity).
+    returns [(identity column, [gallery columns of its m most similar images])] for the k best identities"""
+    pairs = []
+    for j in np.argsort(-best_row)[:k]:
+        block = sim_row[start[j]:ends[j]]
+        pairs.append((j, [start[j] + c for c in np.argsort(-block)[:m]]))
+    return pairs
+
+def bonus_form(inl, thr):
+    """0 up to thr inliers, then grows linearly and stops growing at thr + 30"""
+    return np.minimum(np.maximum(inl - thr, 0), 30) / 30
+
+def with_bonus(res, inl, beta, thr):
+    """same structure as res, with beta * bonus added to the score of every checked identity"""
+    return {sp: (qi, uniq, best + beta * bonus_form(inl[sp], thr)) for sp, (qi, uniq, best) in res.items()}
+
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
 def predict(gal, query, tau, agg='max', topk=5, with_scores=False):
