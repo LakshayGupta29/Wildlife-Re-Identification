@@ -192,7 +192,7 @@ def rank_top5(res, n_queries, tau, topk=5, with_scores=False):
     return (out, sc) if with_scores else out
 
 # --- [Bhawna] loader for the provided SIFT keypoints ---
-def load_sift(data_dir):
+def scan_sift(data_dir):
     """returns two dicts: image id -> descriptors (n x 128, uint8) and image id -> keypoint positions (n x 2)"""
     desc, xy = {}, {}
     # case 1: bundle files with arrays desc, xy, off (start of every image) and ids
@@ -207,6 +207,12 @@ def load_sift(data_dir):
     for path in glob.glob(f'{data_dir}/**/*_desc.npy', recursive=True):
         name = os.path.basename(path)[:-len('_desc.npy')]
         desc[name] = np.load(path); xy[name] = np.load(path.replace('_desc.npy', '_xy.npy'))
+    return desc, xy
+
+def load_sift(data_dir):
+    desc, xy = scan_sift(data_dir)
+    if not desc:   # on Kaggle the sift_features_* folders sit next to the data folder, one level up
+        desc, xy = scan_sift(os.path.dirname(os.path.abspath(data_dir)))
     return desc, xy
 
 SIFT_DESC, SIFT_XY = load_sift(DATA_DIR)
