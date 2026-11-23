@@ -48,3 +48,13 @@ Shares for this version: Himanshu 30, Varun 25, Lakshay 25, Bhawna 20.
 | Varun |  | |
 
 v3a-pcaall differs from v3a-sift only in the PCA fit (train and test descriptors, no labels used).
+
+## Version 3b (MLP embedding score)
+| Member | Part | Commits |
+|---|---|---|
+| Bhawna | v3b pipeline started from v3a-pcaall; MLP settings (hidden units, penalty, epochs, input dimensions, weights tried) | `1a3a9fd` |
+| Varun | `mlp_scores` (one MLPClassifier per species trained from scratch; hidden-layer similarity, best image blended with the identity centroid); `with_mlp`, the MLP weight grid and the per-species tau on the validation splits | `5311917` |
+| Lakshay | Final fit with SIFT bonus and MLP score, submission file, notebook `v3b-mlp-2026-11-23`, tag and release | `15df45a` |
+| Himanshu | Kaggle run and submission v3b-mlp-2026-11-23 (0.82554) | see the tag `v3b-mlp-2026-11-23` |
+
+`v3b_pipeline.py` at the tag `v3b-mlp-2026-11-23` is identical to the code of the Kaggle notebook version `v3b-mlp-2026-11-23`.
