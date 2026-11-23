@@ -12,6 +12,7 @@ One row per Kaggle submission. The tag is the Kaggle notebook version name; it i
 | 6 | `v2c-tune-2026-11-22` | 2026-11-22 | Himanshu | v2b with tuned whitening strength (0.03); PCA fitted on train and test descriptors | 0.815 | 0.79332 |
 | 7 | `v3a-sift-2026-11-22` | 2026-11-22 | Himanshu | v2c plus SIFT keypoint check (top 20 identities, ratio test + RANSAC); PCA fitted on train descriptors only | 0.829 | 0.78066 |
 | 8 | `v3a-pcaall-2026-11-22` | 2026-11-22 | Himanshu | v3a-sift with PCA fitted on train and test descriptors (no labels used) | 0.832 | 0.82332 |
+| 9 | `v3b-mlp-2026-11-23` | 2026-11-23 | Himanshu | v3a-pcaall plus an MLP embedding score (per-species MLPClassifier trained from scratch; hidden-layer similarity added with weight 0.2 tuned on validation) | 0.835 | 0.82554 |
 
 Notes
 1. The v1a validation split was 92.7% `new_individual`, so its score was inflated. The split was fixed in v1b (46% new).
@@ -22,4 +23,4 @@ Notes
 
 Observations: the max over images beat the mean of the two best (0.775 vs 0.750 on four splits); a same-viewpoint bonus lowered the score and was dropped.
 
-**Final submission selected on Kaggle (up to 1):** to be decided before the deadline (currently best: `v3a-pcaall-2026-11-22`).
+**Final submission selected on Kaggle (up to 1):** to be decided before the deadline (currently best: `v3b-mlp-2026-11-23`).
