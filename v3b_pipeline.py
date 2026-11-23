@@ -538,3 +538,43 @@ MLP_ALPHA = 1e-2         # L2 penalty
 MLP_ITERS = 150          # training epochs
 MLP_DIMS = 500           # the first 500 whitened directions are the network input
 MLP_WEIGHTS = [0.0, 0.05, 0.1, 0.2, 0.5]   # weights tried for the MLP score (0 = plain v3a)
+
+def mlp_scores(gal, query):
+    """per species: (queries x identities) score from the hidden layer of an MLP trained on the gallery"""
+    out = {}
+    Xg_all, Xq_all = X(gal)[:, :MLP_DIMS], X(query)[:, :MLP_DIMS]
+    for sp in query['species'].unique():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]
+        qi = np.where(query['species'].to_numpy() == sp)[0]
+        labs = gal['identity'].to_numpy()[gi]
+        G, Q = Xg_all[gi], Xq_all[qi]
+        net = MLPClassifier(hidden_layer_sizes=(MLP_HIDDEN,), alpha=MLP_ALPHA, max_iter=MLP_ITERS, random_state=SEED).fit(G, labs)
+        hidden = lambda Z: l2norm(np.maximum(Z @ net.coefs_[0] + net.intercepts_[0], 0))   # ReLU hidden layer, scaled to length 1
+        hg, hq = hidden(G), hidden(Q)
+        order = np.argsort(labs, kind='stable'); labs_s = labs[order]
+        _, start = np.unique(labs_s, return_index=True)
+        best = np.maximum.reduceat((hq @ hg.T)[:, order], start, axis=1)
+        centroids = l2norm(np.add.reduceat(hg[order], start, axis=0))
+        out[sp] = best + CENTROID_W * (hq @ centroids.T - best)
+    return out
+
+def with_mlp(res, mlp, w):
+    """same structure as res, with w * MLP score added to the score of every identity"""
+    return {sp: (qi, uniq, best + w * mlp[sp]) for sp, (qi, uniq, best) in res.items()}
+
+t0 = time.time()
+mlp_val = [mlp_scores(g, v) for g, v in splits]
+print('MLP scores for the 4 validation splits in', round(time.time() - t0), 's')
+tau_grid_mlp = np.round(np.arange(0.0, 1.5001, 0.02), 2)
+rows = []
+for w in MLP_WEIGHTS:
+    sc, bt = pooled_score([with_mlp(r, m, w) for r, m in zip(res_sift, mlp_val)], tau_grid_mlp)
+    rows.append((w, round(sc, 4), bt))
+mlp_table = pd.DataFrame(rows, columns=['MLP weight', 'val MAP@5', 'tau per species'])
+print(mlp_table)
+MLP_W = float(mlp_table.sort_values('val MAP@5', ascending=False, kind='stable').iloc[0]['MLP weight'])
+print('chosen MLP weight:', MLP_W)
+res_mlp = [with_mlp(r, m, MLP_W) for r, m in zip(res_sift, mlp_val)]
+taus4 = np.round(np.arange(0.0, 1.5001, 0.01), 2)
+best_tau4, tau_table4 = tune_tau(splits, res_mlp, taus4)
+print(tau_table4)
