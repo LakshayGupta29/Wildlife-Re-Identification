@@ -578,3 +578,21 @@ res_mlp = [with_mlp(r, m, MLP_W) for r, m in zip(res_sift, mlp_val)]
 taus4 = np.round(np.arange(0.0, 1.5001, 0.01), 2)
 best_tau4, tau_table4 = tune_tau(splits, res_mlp, taus4)
 print(tau_table4)
+
+# ===== final fit and submission file =====
+# --- final fit on all training data and submission file ---
+res_test = identity_scores(train, test, 'max')
+t0 = time.time()
+inl_test = sift_inliers(train, test, res_test)
+print('SIFT inliers for the test queries in', round(time.time() - t0), 's')
+mlp_test = mlp_scores(train, test)
+print('MLP scores for the test queries done in', round(time.time() - t0), 's')
+test_pred = rank_top5(with_mlp(with_bonus(res_test, inl_test, SIFT_BETA, SIFT_THR), mlp_test, MLP_W), len(test), best_tau4)
+sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
+# format checks from the problem statement
+assert len(sub) == len(test) and sub['id'].is_unique
+assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
+print('share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
+out = '/kaggle/working/submission.csv' if os.path.isdir('/kaggle/working') else 'submission.csv'
+print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG), 'PCA_FIT', PCA_FIT, 'SIFT', (SIFT_K, SIFT_M, SIFT_THR, SIFT_BETA), 'MLP', (MLP_HIDDEN, MLP_ALPHA, MLP_ITERS, MLP_DIMS, MLP_W))
+sub.to_csv(out, index=False); print('wrote', out, sub.shape); print(sub.head())
