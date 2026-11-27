@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3k.13-hyena-views'     # shows up in the output file name
+RUN_NAME = 'v3k.14.2-hyena-rerank-specialist-check'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 25              # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -386,7 +386,109 @@ def twin_feats(sp, qids, ident_g, b, SQ, k_nb=20, min_inl=6):
     nbq = np.argsort(-SQ, 1)[:, :k_nb]
     TW = [{bq: x for bq, x in lgeo_one(qids[j], ident_q, nbq[j], len(qids)).items() if x[1] >= min_inl} for j in range(len(qids))]
     return LGB, TW
-# >>> LAKSHAY v3k.13 part 1/2: hyena whole-animal evidence by photo type -- Lakshay adds 25 line(s) here
+# v3k.13: whole-animal evidence by photo type (hyenas only). For every pair of views (left-right, frontleft-left, ...) learn from the
+# gallery's own labels how similar photos of the SAME animal are vs DIFFERENT animals; each gallery photo then gives a log-likelihood
+# ratio for the query, summed over all photos of an animal (contradicting photos subtract). Local CV: +0.0016 on all 3 splits (hyenas +0.0045).
+USE_LLR, LLR_SPECIES = True, ['hyena']
+LLR_BINS = np.linspace(-0.3, 1.0, 27)
+_LV = {'left', 'right', 'front', 'back', 'down', 'up', 'frontleft', 'frontright', 'backleft', 'backright'}
+def llr_feats(Xg, gid, gview, Xq, qview, S, n_animals):
+    gv = np.array([x if x in _LV else 'missing' for x in gview]); qv = np.array([x if x in _LV else 'missing' for x in qview])
+    SG = Xg @ Xg.T; iu = np.triu_indices(len(gid), 1); same = (gid[iu[0]] == gid[iu[1]]); sg = SG[iu]; H = {}
+    for a_ in sorted(set(gv) | set(qv)):
+        for b_ in sorted(set(gv) | set(qv)):
+            key = tuple(sorted((a_, b_)))
+            if key in H: continue
+            m = ((gv[iu[0]] == a_) & (gv[iu[1]] == b_)) | ((gv[iu[0]] == b_) & (gv[iu[1]] == a_))
+            hs = np.histogram(sg[m & same], LLR_BINS)[0] + 0.5; hd = np.histogram(sg[m & ~same], LLR_BINS)[0] + 0.5
+            H[key] = (np.log(hs / hs.sum()) - np.log(hd / hd.sum())) * min(1.0, (m & same).sum() / 30.0)
+    bi = np.clip(np.digitize(S, LLR_BINS) - 1, 0, len(LLR_BINS) - 2); L_ = np.zeros_like(S)
+    for qvv in set(qv):
+        rq = qv == qvv
+        for gvv in set(gv):
+            cg = gv == gvv; L_[np.ix_(rq, cg)] = H[tuple(sorted((qvv, gvv)))][bi[np.ix_(rq, cg)]]
+    Ls = np.zeros((len(Xq), n_animals)); Lmax = np.full((len(Xq), n_animals), -9.0); Lneg = np.zeros((len(Xq), n_animals))
+    for a in range(len(Xq)):
+        np.add.at(Ls[a], gid, np.clip(L_[a], -3, 3)); np.maximum.at(Lmax[a], gid, L_[a]); np.add.at(Lneg[a], gid, (L_[a] < -1.0).astype(float))
+    return {'llr_sum': Ls, 'llr_max': Lmax, 'llr_neg': Lneg}
+# v3k.14: re-ranking evidence from past retrieval competitions, used by a SECOND ranker for hyena queries only (leopards keep the v3k.13 ranker).
+#  - k-reciprocal re-ranking (Zhong et al., CVPR 2017, person re-ID): a gallery photo counts more if the query is also among ITS nearest neighbours
+#  - reverse nearest neighbours: rank of the query in each gallery photo's own neighbour list, and mutual top-20 counts
+#  - database-side augmentation (DBA, Google Landmark Retrieval winners): every descriptor averaged with its top-3 neighbours before matching
+#  - pair-model whole-animal evidence: a boosted same/different model on photo pairs (view-matched negatives), summed over an animal's photos
+# Local CV (3 matched splits, re-ranking only): hyena queries +0.0032; all queries +0.0010 (+0.0006 / +0.0013 / +0.0009), bootstrap over animals P(gain>0) = 0.985.
+USE_HYR, HYR_SPECIES = True, ['hyena']
+HYR_BASE = ['kr_jac', 'kr_fin', 'kr_cen', 'rev_rank', 'krec', 'dba_max', 'dba_cen']
+PV_BASE = ['pv_sum', 'pv_max', 'pv_mean', 'pv_samev_max', 'pv_neg']
+USE_PV = False   # pair-model evidence: +0.0005 with one random draw of negatives, -0.0001 with another -> left out (code kept for the report)
+HYR_FEATS = HYR_BASE + [c + '_rel' for c in HYR_BASE] + ((PV_BASE + [c + '_rel' for c in PV_BASE]) if USE_PV else [])
+def kreciprocal(Xall, nq, k1=20, k2=6):
+    S_ = Xall @ Xall.T; D_ = np.sqrt(np.maximum(2 - 2 * S_, 0)); N_ = len(D_); D_ = D_ / D_.max(0, keepdims=True)
+    R_ = np.argsort(D_, 1)[:, :k1 + 1]; V_ = np.zeros((N_, N_), np.float32)
+    for i in range(N_):
+        f = R_[i]; bk = R_[f]; rec = f[np.where((bk == i).any(1))[0]]; ex = rec.copy()
+        for j in rec:
+            fj = R_[j, :int(np.around(k1 / 2)) + 1]; bj = R_[fj, :int(np.around(k1 / 2)) + 1]; rj = fj[np.where((bj == j).any(1))[0]]
+            if len(np.intersect1d(rj, rec)) > 2 / 3 * len(rj): ex = np.append(ex, rj)
+        ex = np.unique(ex); w = np.exp(-D_[i, ex]); V_[i, ex] = w / w.sum()
+    if k2 > 1: V_ = np.stack([V_[R_[i, :k2]].mean(0) for i in range(N_)])
+    inv = [np.where(V_[:, i] != 0)[0] for i in range(N_)]; J_ = np.zeros((N_, N_), np.float32)
+    for i in range(nq):
+        tmp = np.zeros(N_, np.float32)
+        for j in np.where(V_[i] != 0)[0]: tmp[inv[j]] += np.minimum(V_[i, j], V_[inv[j], j])
+        J_[i] = 1 - tmp / (2 - tmp)
+    return J_, D_
+def hyr_feats(Xg, gid, Xq, n_animals):
+    nq = len(Xq); Xa = np.vstack([Xq, Xg]); J_, D_ = kreciprocal(Xa, nq); Fin = 0.7 * J_ + 0.3 * D_
+    jac = 1 - J_[:nq, nq:]; fin = -Fin[:nq, nq:]
+    S_ = Xa @ Xa.T; np.fill_diagonal(S_, -9); RK = np.argsort(np.argsort(-S_, 1), 1)
+    rev = RK[nq:, :nq].T.astype(float); fwd = RK[:nq, nq:].astype(float)
+    nb_ = np.argsort(-(Xa @ Xa.T), 1)[:, :3]; w3 = (3 - np.arange(3)) / 3; Y = (Xa[nb_] * w3[None, :, None]).sum(1); Y /= np.linalg.norm(Y, axis=1, keepdims=True)
+    Yq, Yg = Y[:nq], Y[nq:]; SY = Yq @ Yg.T
+    out = {n: np.zeros((nq, n_animals)) for n in HYR_BASE}
+    for cc in range(n_animals):
+        m = np.where(gid == cc)[0]
+        if not len(m): continue
+        out['kr_jac'][:, cc] = jac[:, m].max(1); out['kr_fin'][:, cc] = fin[:, m].max(1); out['kr_cen'][:, cc] = jac[:, m].mean(1)
+        out['rev_rank'][:, cc] = -np.log1p(rev[:, m].min(1)); out['krec'][:, cc] = ((rev[:, m] < 20) & (fwd[:, m] < 20)).sum(1)
+        out['dba_max'][:, cc] = SY[:, m].max(1); cv_ = Yg[m].mean(0); out['dba_cen'][:, cc] = Yq @ (cv_ / np.linalg.norm(cv_))
+    return out
+from sklearn.ensemble import HistGradientBoostingClassifier
+_PVL = ['left', 'right', 'front', 'back', 'down', 'up', 'frontleft', 'frontright', 'backleft', 'backright', 'missing']; _PVI = {v: i for i, v in enumerate(_PVL)}
+def _pvpf(A, B, va, vb):
+    lo = np.minimum(va, vb); hi = np.maximum(va, vb)
+    return np.hstack([A[:, :300] * B[:, :300], np.abs(A[:, :100] - B[:, :100]), (A * B).sum(1, keepdims=True), (lo * 11 + hi).astype(np.float32)[:, None]]).astype(np.float32)
+def pv_feats(Xg, gid, gview, Xq, qview, b, S):
+    rng_ = np.random.default_rng(0); gv = np.array([_PVI.get(str(x), 10) for x in gview]); qv = np.array([_PVI.get(str(x), 10) for x in qview])
+    pos = []
+    for c_, idx in pd.Series(np.arange(len(gid))).groupby(gid):
+        idx = idx.to_numpy()
+        if len(idx) < 2: continue
+        pr = [(i, j) for ii, i in enumerate(idx) for j in idx[ii + 1:]]
+        if len(pr) > 60: pr = [pr[t] for t in rng_.choice(len(pr), 60, replace=False)]
+        pos += pr
+    pos = np.array(pos); neg = []
+    for (i, j) in pos:
+        for _ in range(2):
+            cand = np.flatnonzero((gv == gv[j]) & (gid != gid[i]))
+            if len(cand): neg.append((i, rng_.choice(cand)))
+    neg = np.array(neg); P_ = np.vstack([pos, neg]); y_ = np.r_[np.ones(len(pos)), np.zeros(len(neg))]
+    m_ = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, max_depth=6, random_state=0).fit(_pvpf(Xg[P_[:, 0]], Xg[P_[:, 1]], gv[P_[:, 0]], gv[P_[:, 1]]), y_)
+    R_ = {n: np.full(b.shape, np.nan) for n in PV_BASE}
+    for a0 in range(0, len(Xq), 100):
+        rq, rg, rc = [], [], []
+        for a in range(a0, min(a0 + 100, len(Xq))):
+            for c in np.argsort(-b[a])[:20]:
+                ph = np.flatnonzero(gid == c); ph = ph[np.argsort(-S[a, ph])][:25]; rq += [a] * len(ph); rg += list(ph); rc += [c] * len(ph)
+        rq, rg, rc = np.array(rq), np.array(rg), np.array(rc)
+        p_ = m_.predict_proba(_pvpf(Xq[rq], Xg[rg], qv[rq], gv[rg]))[:, 1]
+        d_ = pd.DataFrame({'a': rq, 'c': rc, 'p': p_, 'same': qv[rq] == gv[rg]}); d_['lg'] = np.clip(np.log(np.clip(d_.p, 1e-4, 1 - 1e-4) / np.clip(1 - d_.p, 1e-4, 1)), -4, 4)
+        G_ = d_.groupby(['a', 'c'])
+        agg = pd.DataFrame({'pv_sum': G_['lg'].sum(), 'pv_max': G_['p'].max(), 'pv_mean': G_['p'].mean(), 'pv_neg': G_['p'].apply(lambda s: (s < 0.1).sum())})
+        agg['pv_samev_max'] = d_[d_.same].groupby(['a', 'c'])['p'].max()
+        ia, ic = agg.index.get_level_values(0).to_numpy(), agg.index.get_level_values(1).to_numpy()
+        for n in PV_BASE: R_[n][ia, ic] = agg[n].to_numpy()
+    return R_
 n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
@@ -1079,6 +1181,11 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
         AD = addon_features(Xg, labs[order], gview, start, ends, Xq, qview, b, S, SQ, conf, lab_q, gal['id'].astype(str).to_numpy()[gi][order], query['id'].astype(str).to_numpy()[qi])   # v3k
         GF = graph_features(SQ, S, b, start, tau[sp]) if USE_GRAPH_V3L else None   # v3k.10 (Lakshay's v3l)
         LLRM = llr_feats(Xg, np.searchsorted(uniq, labs[order]), gview, Xq, qview, S, len(uniq)) if (USE_LLR and sp in LLR_SPECIES) else None   # v3k.13
+        HYRM = PVM = None
+        if USE_HYR:   # v3k.14: re-ranking evidence for hyenas (pair-model evidence only if USE_PV)
+            _t14 = time.time(); PVM = pv_feats(Xg, np.searchsorted(uniq, labs[order]), gview, Xq, qview, b, S) if USE_PV else None
+            if sp in HYR_SPECIES: HYRM = hyr_feats(Xg, np.searchsorted(uniq, labs[order]), Xq, len(uniq))
+            print(f'v3k.14 evidence for {sp}: {len(Xq)} queries in {round(time.time() - _t14)} s', flush=True)
         LGB = TW = None
         if LNB is not None and USE_LGEO and USE_TWIN:   # v3k.9
             LGB, TW = twin_feats(sp, query['id'].astype(str).to_numpy()[qi], IDN_G, b, SQ)
@@ -1128,6 +1235,8 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                                  **(dict(tt_geo=TWF[int(c)][0], tt_bsc=TWF[int(c)][1]) if TWF is not None else {}),
                                  **({key: mat[a, c] for key, mat in GF.items()} if GF is not None else {}),
                                  **({key: mat[a, c] for key, mat in LLRM.items()} if LLRM is not None else {}),
+                                 **({key: mat[a, c] for key, mat in HYRM.items()} if HYRM is not None else {}),
+                                 **({key: mat[a, c] for key, mat in PVM.items()} if PVM is not None else {}),
                                  **({'diff': DIFF[a,c]} if USE_DIFFUSION else {}),
                                  **({'recip': REC[a,c]} if USE_RECIPROCAL else {}),
                                  **({key: mat[a,c] for key,mat in VM.items()} if USE_VIEW else {})))
@@ -1158,6 +1267,11 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             if _c not in df: df[_c] = np.nan
         g_ = df.groupby('qid')
         for _c in ['llr_sum', 'llr_max', 'llr_neg']: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
+    if USE_HYR:   # v3k.14 (re-ranking columns: leopard rows NaN; pair-model columns: candidates outside the base top 20 NaN)
+        for _c in HYR_BASE + PV_BASE:
+            if _c not in df: df[_c] = np.nan
+        g_ = df.groupby('qid')
+        for _c in HYR_BASE + PV_BASE: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
     if USE_LNBNN and USE_LGEO and USE_TWIN:   # v3k.9 (hyena rows: NaN)
         for _c in ['tt_geo', 'tt_bsc', 'q_tt_n', 'q_tt_best']:
             if _c not in df: df[_c] = np.nan
@@ -1178,7 +1292,7 @@ if USE_RECIPROCAL: STACK_FEATS += ['recip']
 if USE_SL: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5
 if USE_LNBNN: STACK_FEATS += ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar']   # v3k.6
 if USE_GRAPH_V3L: STACK_FEATS += GRAPH_FEATS   # v3k.10
-# >>> LAKSHAY v3k.13 part 2/2: hyena whole-animal evidence by photo type -- Lakshay adds 1 line(s) here
+if USE_LLR: STACK_FEATS += ['llr_sum', 'llr_max', 'llr_neg', 'llr_sum_rel', 'llr_max_rel', 'llr_neg_rel']   # v3k.13
 if USE_LNBNN and USE_LGEO and USE_TWIN: STACK_FEATS += ['tt_geo', 'tt_bsc', 'tt_geo_rel', 'tt_bsc_rel', 'q_tt_n', 'q_tt_best']   # v3k.9: +0.0012 on all 3 splits locally
 if USE_LNBNN and USE_LGEO: STACK_FEATS += LGEO_NAMES + ['lgeo_rel', 'lgeo_n_rel', 'lgeo_cov_rel', 'q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt']   # v3k.8: +0.0022 on all 3 splits locally
 STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
@@ -1263,6 +1377,9 @@ if USE_GRAPH_V3L:   # v3k.10: paired check on the same folds -- keep Lakshay's g
     print(f'v3k.10 graph features: with {cv_stack:.4f} | without {map_from(TS, "pred_ng"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
     if _keep: STACK_FEATS = _all
     else: USE_GRAPH_V3L = False; TS['pred'] = TS['pred_ng']; cv_stack = map_from(TS, 'pred')
+# >>> VARUN v3k.14.2 part 1/2: specialist self-check -- Varun adds 7 line(s) here
+    # >>> BHAWNA v3k.14.2 part 1/1: specialist-check printout -- Bhawna adds 1 line(s) here
+    # >>> VARUN v3k.14.2 part 2/2: specialist self-check -- Varun adds 2 line(s) here
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
 
@@ -1337,6 +1454,17 @@ def round2_feats(Tdf, qframe_of, fold_of=None):
             if ws > 0: out.loc[rows_kn, 'prop2'] = pr / ws; out.loc[rows_all, 'newnb2'] = nn / ws
     out['prop2_rel'] = out['prop2'] - out.groupby(Tdf['qid'])['prop2'].transform('max')
     return out
+if USE_HYR:   # v3k.14: second ranker (all v3k.13 features + re-ranking evidence); its ranks replace the main ranker's for hyena queries only
+    HY_FEATS = STACK_FEATS + HYR_FEATS; TS['pred_h'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred_h'] = fit_ranker_f(tr_, HY_FEATS).predict(TS.loc[te_, HY_FEATS], TS.loc[te_, 'qid'])
+    TS['pred_c'] = np.where(TS.sp == 0, TS['pred_h'], TS['pred'])
+    _d = [map_from(TS[TS.split == k], 'pred_c') - map_from(TS[TS.split == k], 'pred') for k in range(len(STACK_SEEDS))]
+    _dh = [map_from(TS[(TS.split == k) & (TS.sp == 0)], 'pred_c') - map_from(TS[(TS.split == k) & (TS.sp == 0)], 'pred') for k in range(len(STACK_SEEDS))]
+    _gain = map_from(TS, 'pred_c') - cv_stack
+    print(f'v3k.14 hyena ranker: all queries {cv_stack:.4f} -> {map_from(TS, "pred_c"):.4f} ({_gain:+.4f}) | per split', [round(x, 4) for x in _d], '| hyena queries per split', [round(x, 4) for x in _dh])
+    USE_HYR = USE_STACK and _gain > 0 and min(_d) > -0.0005
+    print('v3k.14 use the hyena ranker for the test:', USE_HYR)
 if USE_STACK and USE_ROUND2:
     fold_of = {}
     for f_, (trq, teq) in enumerate(GroupKFold(5).split(qg, groups=qg.values)):   # same folds as the cross-validation above
@@ -1368,6 +1496,28 @@ if USE_STACK:
         R2t = round2_feats(TT, lambda key: test)
         for c in R2_FEATS: TT[c] = R2t[c].to_numpy()
         TT['pred'] = ranker2.predict(TT[STACK_FEATS + R2_FEATS], TT['qid']); print('v3k.7: test predictions from the round-2 ranker')
+    if USE_HYR:   # v3k.14: hyena queries ranked by the hyena ranker -- only if three safety checks pass, otherwise exactly v3k.13
+        ranker_h = fit_ranker_f(TS, HY_FEATS); _mh = (TT.sp == 0).to_numpy(); _ph = ranker_h.predict(TT.loc[_mh, HY_FEATS], TT.loc[_mh, 'qid'])
+        def _top_and_new(df, col):
+            s_ = df.sort_values(['qid', col], ascending=[True, False], kind='stable').groupby('qid').head(1).set_index('qid')
+            return s_['cand'], (s_['is_new'] == 1).mean()
+        # check 1: feature shift between validation (hyena rows of TS) and test, in validation standard deviations (v3k.7 lesson)
+        _hs = TS[TS.sp == 0]; _ht = TT[_mh]
+        _z = {c: abs(_ht[c].mean() - _hs[c].mean()) / (_hs[c].std() + 1e-9) for c in HYR_FEATS if c in _ht and _hs[c].notna().any()}
+        _zmax = max(_z.values()); print('v3k.14 check 1: test-vs-validation shift of the hyena re-ranking features (std units):', {k: round(v, 2) for k, v in sorted(_z.items(), key=lambda kv: -kv[1])[:5]})
+        # check 2: share of hyena queries with new_individual first must stay close to the main ranker's
+        _d1 = TT[_mh].copy(); _d1['ph'] = _ph
+        _top_m, _new_m = _top_and_new(_d1, 'pred'); _top_h, _new_h = _top_and_new(_d1, 'ph')
+        # check 3: how often the hyena ranker changes the top answer on test, against how often it did so in cross-validation
+        _cv = TS[TS.sp == 0]; _tcm, _ = _top_and_new(_cv, 'pred'); _tch, _ = _top_and_new(_cv, 'pred_h')
+        _chg_cv = float((_tcm != _tch.reindex(_tcm.index)).mean()); _chg_te = float((_top_m != _top_h.reindex(_top_m.index)).mean())
+        print(f'v3k.14 check 2: hyena new_individual-first share: main ranker {_new_m:.3f} | hyena ranker {_new_h:.3f}')
+        print(f'v3k.14 check 3: hyena top answer changed by the hyena ranker: cross-validation {_chg_cv:.3f} | test {_chg_te:.3f}')
+        _ok = (_zmax < 0.5) and (abs(_new_h - _new_m) <= 0.03) and (_chg_te <= max(2 * _chg_cv, _chg_cv + 0.02))
+        if _ok:
+            TT.loc[_mh, 'pred'] = _ph; print(f'v3k.14: all checks passed -> {TT.loc[_mh, "qid"].nunique()} hyena test queries ranked by the hyena ranker')
+        else:
+            USE_HYR = False; print('v3k.14: a safety check FAILED -> hyena ranker NOT used; predictions are exactly v3k.13 (check 1 < 0.5, check 2 within 0.03, check 3 within 2x CV)')
     # v3k.8b: guard against a shift in how often new_individual is ranked first on test (v3k.5 = 41.7%, the level that scored best)
     # v3k.8b/9: keep the test share of new_individual-first inside the band where v3k.5 scored best (v3k.5 = 0.417; v3k.7 = 0.461 lost 0.017)
     NEW_FIRST_LO, NEW_FIRST_HI = 0.395, 0.425
