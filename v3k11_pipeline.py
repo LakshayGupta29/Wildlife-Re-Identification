@@ -247,7 +247,52 @@ USE_TWIN = True     # v3k.9: verified twins among the other query photos (test-t
 USE_GRAPH_V3L = True   # v3k.10: Lakshay's v3l graph features; kept only if they win on all 3 matched splits in the CV below
 GRAPH_FEATS = ['diff_local', 'diff_wide', 'diff_adaptive', 'anchor_mass', 'anchor_rel']
 # [Lakshay] v3l: local / wide / confidence-aware diffusion over the query graph, and gallery-anchored label propagation
-# >>> LAKSHAY v3k.11 part 1/1: v3l graph features -- Lakshay adds 46 line(s) here
+def graph_features(SQ, S, b, start, tau):
+    nq, nc = b.shape
+    top = b.max(1)
+    margin = top - np.partition(b, -2, axis=1)[:, -2] if nc > 1 else np.zeros(nq)
+    # Smooth confidence proxy; not a calibrated probability.
+    known = 1 / (1 + np.exp(-np.clip((top-tau)/0.05, -30, 30)))
+    conf = known * (0.2 + 0.8*np.clip(margin/0.15, 0, 1))
+    alpha = (0.1 + 0.5*(1-conf))*known
+    def adjacency(k, reliable=False):
+        k = min(k, max(0,nq-1))
+        if not k: return csr_matrix((nq,nq), dtype=np.float32)
+        ix = np.argsort(-SQ, axis=1)[:, :k]
+        w = np.maximum(np.take_along_axis(SQ,ix,1)-T2T_THR,0)
+        A = csr_matrix((w.ravel(),(np.repeat(np.arange(nq),k),ix.ravel())),shape=(nq,nq))
+        A.eliminate_zeros(); A = A.multiply(A.T.sign()).tocsr()
+        if reliable: A = A.multiply(conf[None,:]).tocsr()
+        return A
+    def propagate(A, a, steps, anchors=None):
+        mass = np.asarray(A.sum(1)).ravel()
+        if anchors is not None: mass = mass + anchors.sum(1)
+        inv = 1/np.maximum(mass,1e-12)
+        F = b.copy(); a = np.broadcast_to(a,(nq,))[:,None]
+        for _ in range(steps):
+            msg = A @ F
+            if anchors is not None: msg = msg + anchors
+            F = (1-a)*b + a*msg*inv[:,None]
+            F[mass==0] = b[mass==0]
+        return F
+    A = adjacency(10,True)
+    # Gallery anchors: known gallery labels contribute fixed one-hot evidence.
+    # Use only strong top gallery edges, aggregate by identity, scale to base-score range.
+    kg = min(5,S.shape[1]); ix = np.argsort(-S,axis=1)[:,:kg]
+    sim = np.take_along_axis(S,ix,1)
+    w = np.maximum(sim-0.1,0)**2
+    labels = np.searchsorted(start,ix,side='right')-1
+    anchors = np.zeros_like(b)
+    np.add.at(anchors,(np.arange(nq)[:,None],labels),w)
+    # Keep anchor evidence separate from raw score diffusion; normalized label mass.
+    mass = np.asarray(A.sum(1)).ravel()+anchors.sum(1)
+    F = np.zeros_like(b)
+    for _ in range(5):
+        F = (A @ F + anchors)/np.maximum(mass[:,None],1e-12)
+    return {'diff_local':propagate(adjacency(3),0.3,2),
+            'diff_wide':propagate(adjacency(20),0.5,5),
+            'diff_adaptive':propagate(A,alpha,3),
+            'anchor_mass':F, 'anchor_rel':F-F.max(1,keepdims=True)}
 if USE_LNBNN:
     try:
         import faiss
