@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3k.16-sibling-pass2-mlp02-8splits'     # shows up in the output file name
+RUN_NAME = 'v3k.17-train-8splits'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 25              # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -927,8 +927,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.model_selection import GroupKFold
-# >>> LAKSHAY v3k.16 part 1/1: eight matched splits -- Lakshay adds 1 line(s) here
-# >>> BHAWNA v3k.16 part 1/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 1 line(s) here
+STACK_SEEDS = [0, 1, 2, 3, 4, 5, 6, 7]   # v3k.16: eight matched splits (3 -> 5 splits gave +0.0008 on splits 0-2; learning curve still rising)
+STACK_MLP_W = 0.2   # v3k.16: MLP weight inside the ranker's base score (was MLP_W; local test +0.0005, all 3 splits positive)
 SL_AS_FEATURE = False   # v3k.16: specialist probability NOT a ranker feature (v3k.14.2: dropping it gave +0.0019, every split up); its candidates still join the union
 STACK_NC = 20               # v3k: 20 candidates, as in v3i (50 gave no gain in v3j)
 # v3k.3: Lakshay's retrieval additions (from v3k.2) on top of the v3k.1 add-ons
@@ -1597,14 +1597,16 @@ if USE_STACK:
         # check 1: validation -> test shift of the pass-2 features, in validation standard deviations
         _z = {c: abs(TT[c].mean() - TS[c].mean()) / (TS[c].std() + 1e-9) for c in S2_FEATS if TS[c].notna().any()}
         _zmax = max(_z.values())
-        # >>> BHAWNA v3k.16 part 2/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 3 line(s) here
+        # check 2: share of test queries with new_individual first must stay close to the first pass (v3k.7 went 0.417 -> 0.461)
+        _tt = TT[['qid', 'cand', 'is_new', 'pred']].copy(); _tt['p2'] = _p2
+        _top1, _new1 = _top_new(_tt, 'pred'); _top2, _new2 = _top_new(_tt, 'p2')
         # check 3: how often pass 2 changes the top answer on test vs in cross-validation
         _chg = float((_top1 != _top2.reindex(_top1.index)).mean())
         print('v3k.16 check 1: pass-2 feature shift (std units):', {k: round(v, 2) for k, v in sorted(_z.items(), key=lambda kv: -kv[1])[:5]})
-        # >>> BHAWNA v3k.16 part 3/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 1 line(s) here
+        print(f'v3k.16 check 2: new_individual first: first pass {_new1:.3f} | pass 2 {_new2:.3f}')
         print(f'v3k.16 check 3: top answer changed by pass 2: cross-validation {S2_CHG_CV:.3f} | test {_chg:.3f}')
         _ok = (_zmax < 0.5) and (abs(_new2 - _new1) <= 0.03) and (_chg <= max(2 * S2_CHG_CV, S2_CHG_CV + 0.02))
-        if _ok: TT['pred'] = _p2; print(f'v3k.16: all checks passed -> test predictions from pass 2')
+        if _ok: TT['pred'] = _p2; TT['pred_p2'] = _p2; print(f'v3k.16: all checks passed -> test predictions from pass 2')
         else: USE_SUP2 = False; print('v3k.16: a safety check FAILED -> pass 2 NOT used; predictions from the first-pass ranker (check 1 < 0.5, check 2 within 0.03, check 3 within 2x CV)')
     if USE_ROUND2:   # v3k.7: round-2 features from the round-1 test scores, then the round-2 ranker
         ranker2 = fit_ranker_f(TS, STACK_FEATS + R2_FEATS)
@@ -1669,3 +1671,48 @@ if USE_STACK:
     sub.to_csv(out, index=False); print('v3k wrote', out, sub.shape); print(sub.head())
 else:
     print('v3k: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
+
+# ===== [Himanshu] v3k.17: save every trained artifact for the inference notebook, then try pass 3 =====
+# Nothing above this cell is changed: submission.csv is exactly the v3k.16 method (pass 2 if its checks passed).
+import os, io, types, pickle, shutil, joblib, time
+ART = '/kaggle/working/artifacts' if os.path.isdir('/kaggle/working') else 'artifacts'
+os.makedirs(ART, exist_ok=True)
+_SKIP_NAMES = {'TS', 'TT', 'SIFT_DESC', 'SIFT_XY', 'SIFT_CACHE', 'RAW_CACHE', 'feat', 'feat_raw', 'stack_parts', 'stack_splits',
+               'splits', 'SLF', 'In', 'Out', 'LN', 'NBR', 'NBK', 'KXY', 'exit', 'quit', 'get_ipython'}
+def _save_state(path):
+    state, skipped = {}, []
+    for k, v in list(globals().items()):
+        if k.startswith('_') or k in _SKIP_NAMES: continue
+        if isinstance(v, (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)): continue
+        try:
+            if isinstance(v, np.ndarray) and v.nbytes > 150e6: skipped.append(k); continue
+            if isinstance(v, pd.DataFrame) and v.memory_usage(deep=False).sum() > 150e6: skipped.append(k); continue
+            b = pickle.dumps(v, protocol=4)
+            if len(b) > 400e6: skipped.append(k); continue
+            state[k] = v
+        except Exception:
+            skipped.append(k)
+    joblib.dump(state, path, compress=3)
+    print(f'v3k.17 saved {len(state)} objects to {path} ({os.path.getsize(path) / 1e6:.1f} MB) | skipped (too big or not picklable): {sorted(skipped)}')
+_t0 = time.time()
+# validation statistics the inference checks need (TS itself is too big to save)
+try:
+    TS_STATS = {c: (float(TS[c].mean()), float(TS[c].std()), bool(TS[c].notna().any())) for c in TS.columns if pd.api.types.is_numeric_dtype(TS[c])}
+except Exception as _e: TS_STATS = {}; print('v3k.17: TS_STATS failed:', repr(_e))
+STATE_PASS2_SUBMISSION = sub.copy()
+try:
+    _save_state(f'{ART}/v3k17_state.joblib')
+except Exception as _e:   # fallback: save the essential pieces one by one, so the run never fails here
+    import traceback; traceback.print_exc(); print('v3k.17: full save failed, saving essentials one by one:', repr(_e))
+    for _k in ['ranker', 'ranker_s2', 'sl_final', 'STACK_FEATS', 'S2_FEATS', 'SUP_FEATS', 'stack_tau', 'best_tau4', 'MLP_W', 'STACK_MLP_W', 'SIFT_THR', 'SIFT_BETA',
+               'RAW_W', 'STACK_RAW_W', 'USE_SUP', 'USE_SUP2', 'USE_GRAPH_V3L', 'USE_STACK', 'S2_CHG_CV', 'TS_STATS', 'NEW_FIRST_LO', 'NEW_FIRST_HI', 'pca', 'STATE_PASS2_SUBMISSION']:
+        try:
+            if _k in globals(): joblib.dump(globals()[_k], f'{ART}/{_k}.joblib', compress=3)
+        except Exception as _e2: print('  could not save', _k, repr(_e2))
+try:
+    shutil.copy(out, f'{ART}/submission_pass2.csv')
+except Exception as _e: print('v3k.17: could not copy submission.csv:', repr(_e))
+print('v3k.17: pass-2 artifacts saved in', round(time.time() - _t0), 's')
+
+# >>> VARUN v3k.17 part 1/1: pass-3 attempt with CV check -- Varun adds 62 line(s) here
+# >>> BHAWNA v3k.17 part 1/1: list the saved artifact files -- Bhawna adds 1 line(s) here
