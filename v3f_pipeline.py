@@ -679,13 +679,53 @@ def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
 # per-image descriptor quality: original norm, PCA reconstruction error, keypoint count
 _rawn = np.linalg.norm(feat_raw, axis=1); _rn = feat_raw / (_rawn[:, None] + 1e-12)
 _p256 = PCA(256, random_state=SEED).fit(_rn); _recon = np.linalg.norm(_rn - _p256.inverse_transform(_p256.transform(_rn)), axis=1)
-# >>> VARUN v3f part 1/4: candidate feature table for the ranker -- Varun adds 1 line(s) here
+def _row(i): return row_of[str(i)]
 
-# >>> VARUN v3f part 2/4: candidate feature table for the ranker -- Varun adds 5 line(s) here
+def all_scores(gal, query):
+    """the v3e score pieces for one gallery/query pair"""
+    res = identity_scores(gal, query, 'max'); inl = sift_inliers(gal, query, res); raw = raw_matches(gal, query, res); mlp = mlp_scores(gal, query)
+    score = with_raw(with_mlp(with_bonus(res, inl, SIFT_BETA, SIFT_THR), mlp, MLP_W), raw, STACK_RAW_W)
+    return score, res, inl, raw, mlp
 
-# >>> VARUN v3f part 3/4: candidate feature table for the ranker -- Varun adds 10 line(s) here
+def decoy_support(Xq, top, tau_sp):
+    """pseudo-new animals: confidently-new queries grouped into clusters of 2+; per query, how far the best such animal beats its best known animal"""
+    conf = np.where(top < tau_sp)[0]; out = np.zeros(len(top))
+    if len(conf) < 3: return out
+    lab = fcluster(linkage(Xq[conf], 'average', metric='cosine'), t=DECOY_CUT, criterion='distance')
+    multi = np.bincount(lab)[lab] >= 2
+    if not multi.any(): return out
+    S = Xq @ Xq[conf].T; S[conf, np.arange(len(conf))] = -9          # a query never supports itself
+    dec = np.where(multi[None], S, -9).max(1)
+    return np.maximum(dec - top, 0)
 
-# >>> VARUN v3f part 4/4: candidate feature table for the ranker -- Varun adds 28 line(s) here
+def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
+    """one row per (query, candidate) and one new_individual row per query"""
+    rows = []; Xg_all = X(gal); qcount = qid0
+    for sp, (qi, uniq, b) in score.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]; labs = gal['identity'].to_numpy()[gi]; order = np.argsort(labs, kind='stable')
+        _, start = np.unique(labs[order], return_index=True); ends = np.append(start[1:], len(labs))
+        Xg = Xg_all[gi][order]; Xgr = _rn[[_row(i) for i in gal['id'].to_numpy()[gi][order]]]; gview = gal['viewpoint'].fillna('missing').to_numpy()[gi][order]
+        Xq = X(query.iloc[qi]); Xqr = _rn[[_row(i) for i in query['id'].to_numpy()[qi]]]; qview = query['viewpoint'].fillna('missing').to_numpy()[qi]
+        S = Xq @ Xg.T; srt = [np.sort(S[:, s0:e0], 1)[:, ::-1] for s0, e0 in zip(start, ends)]
+        st = {n: np.stack([x[:, :kk].mean(1) for x in srt], 1) for n, kk in [('max', 1), ('top2', 2), ('top3', 3), ('top5', 5)]}
+        st['gap'] = np.stack([x[:, 0] - (x[:, 1] if x.shape[1] > 1 else x[:, 0] - 0.2) for x in srt], 1)
+        cen = np.add.reduceat(Xg, start, 0); cen /= np.linalg.norm(cen, axis=1, keepdims=True); st['cen'] = Xq @ cen.T
+        st['rawcos'] = np.maximum.reduceat(Xqr @ Xgr.T, start, axis=1); st['glob'] = res[sp][2]
+        nimg = np.diff(np.append(start, len(labs))); views = [set(gview[s0:e0]) for s0, e0 in zip(start, ends)]
+        rank = lambda a: np.argsort(np.argsort(-a, 1), 1); Rv, Rg, Rm = rank(b), rank(st['glob']), rank(mlp[sp])
+        dens = np.sort(S, 1)[:, -10:].mean(1); top = b.max(1); dec = decoy_support(Xq, top, tau[sp])
+        tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
+        for a in range(len(qi)):
+            o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
+            q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
+                     q_inl1=inl[sp][a].max(), q_raw1=raw[sp][a].max(), q_recon=_recon[r_], q_norm=_rawn[r_], q_nkp=len(SIFT_XY.get(str(qids[a]), [])), q_decoy=dec[a])
+            for c in np.argsort(-b[a])[:STACK_NC]:
+                rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
+                                 **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
+                                 nimg=np.log(nimg[c]), nview=len(views[c]), sameview=int(qview[a] in views[c]), mlp=mlp[sp][a, c], rank_mlp=Rm[a, c], inl=inl[sp][a, c], raw=raw[sp][a, c]))
+            rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual')))
+            qcount += 1
+    return pd.DataFrame(rows), qcount
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
                'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
