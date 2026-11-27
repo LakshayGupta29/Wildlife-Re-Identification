@@ -927,7 +927,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.model_selection import GroupKFold
-# >>> LAKSHAY v3k.16 part 1/1: eight matched splits -- Lakshay adds 1 line(s) here
+STACK_SEEDS = [0, 1, 2, 3, 4, 5, 6, 7]   # v3k.16: eight matched splits (3 -> 5 splits gave +0.0008 on splits 0-2; learning curve still rising)
 # >>> BHAWNA v3k.16 part 1/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 1 line(s) here
 SL_AS_FEATURE = False   # v3k.16: specialist probability NOT a ranker feature (v3k.14.2: dropping it gave +0.0019, every split up); its candidates still join the union
 STACK_NC = 20               # v3k: 20 candidates, as in v3i (50 gave no gain in v3j)
