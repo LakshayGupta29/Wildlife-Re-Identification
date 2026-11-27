@@ -1377,9 +1377,16 @@ if USE_GRAPH_V3L:   # v3k.10: paired check on the same folds -- keep Lakshay's g
     print(f'v3k.10 graph features: with {cv_stack:.4f} | without {map_from(TS, "pred_ng"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
     if _keep: STACK_FEATS = _all
     else: USE_GRAPH_V3L = False; TS['pred'] = TS['pred_ng']; cv_stack = map_from(TS, 'pred')
-# >>> VARUN v3k.14.2 part 1/2: specialist self-check -- Varun adds 7 line(s) here
+if USE_SL:   # v3k.14: specialist self-check. In v3k.11 and v3k.13 the specialist was the 2nd-largest ranker input (sl_p gain 0.17-0.23; 0.63 in v3k.7)
+    # yet removing it helped CV (-0.0005, -0.0009). Keep its two ranker features only if they help on every matched split (its candidates stay either way).
+    _SLF_COLS = ['sl_p', 'sl_rel']; _all = list(STACK_FEATS); STACK_FEATS = [f for f in _all if f not in _SLF_COLS]; TS['pred_nsl'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred_nsl'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
+    _d = [map_from(TS[TS.split == k], 'pred') - map_from(TS[TS.split == k], 'pred_nsl') for k in range(len(STACK_SEEDS))]
+    _keep = min(_d) > 0 and (cv_stack - map_from(TS, 'pred_nsl')) >= 0.0005
     # >>> BHAWNA v3k.14.2 part 1/1: specialist-check printout -- Bhawna adds 1 line(s) here
-    # >>> VARUN v3k.14.2 part 2/2: specialist self-check -- Varun adds 2 line(s) here
+    if _keep: STACK_FEATS = _all
+    else: TS['pred'] = TS['pred_nsl']; cv_stack = map_from(TS, 'pred')
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
 
