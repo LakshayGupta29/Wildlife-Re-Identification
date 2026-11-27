@@ -729,7 +729,19 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
                'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
-# >>> LAKSHAY v3h part 1/1: tuned ranker (7 leaves) and 5-seed rank averaging -- Lakshay adds 13 line(s) here
+STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
+STACK_BAG = 5               # v3h: number of rankers (different seeds) whose per-query ranks are averaged
+def new_ranker(seed=SEED):
+    return lgb.LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05, num_leaves=STACK_LEAVES, min_child_samples=40, subsample=0.8, subsample_freq=1,
+                          colsample_bytree=0.8, lambdarank_truncation_level=5, verbose=-1, random_state=seed)
+class BaggedRanker:
+    """STACK_BAG rankers with different seeds; predict() returns, for every row, the mean of its within-query rank (0..1) over the rankers"""
+    def __init__(self, models): self.models = models
+    def predict(self, X, qid):
+        return np.mean([pd.Series(m.predict(X)).groupby(np.asarray(qid)).rank(pct=True).to_numpy() for m in self.models], axis=0)
+def fit_ranker(T):
+    T = T.sort_values('qid', kind='stable'); grp = T.groupby('qid', sort=False).size().to_numpy()
+    return BaggedRanker([new_ranker(SEED + s).fit(T[STACK_FEATS], T['lab'], group=grp) for s in range(STACK_BAG)])
 def map_from(T, col):
     s = []
     for _, d in T.groupby('qid', sort=False):
