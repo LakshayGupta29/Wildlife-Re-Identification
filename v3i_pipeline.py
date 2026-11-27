@@ -772,7 +772,8 @@ cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
 for k in range(len(STACK_SEEDS)):
     d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
 print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
-# >>> VARUN v3i part 1/2: use the ranker only if it beats the base score in CV -- Varun adds 2 line(s) here
+USE_STACK = cv_stack > cv_base
+print('use the ranker for the submission:', USE_STACK)
 
 # --- [Himanshu] v3f: final ranker and test predictions ---
 if USE_STACK:
@@ -792,4 +793,4 @@ if USE_STACK:
     print('v3i: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
     sub.to_csv(out, index=False); print('v3i wrote', out, sub.shape); print(sub.head())
 else:
-    # >>> VARUN v3i part 2/2: use the ranker only if it beats the base score in CV -- Varun adds 1 line(s) here
+    print('v3i: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
