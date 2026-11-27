@@ -921,7 +921,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.model_selection import GroupKFold
-# >>> BHAWNA v3k.15 part 1/1: five matched splits -- Bhawna adds 1 line(s) here
+STACK_SEEDS = [0, 1, 2, 3, 4]     # v3k.15: five matched splits = more ranker training queries (local learning curve: 33% -> 67% -> 100% of the
                                   # training animals gave 0.9112 -> 0.9166 -> 0.9194, still rising). Splits 0-2 are the same as in v3k.14.
 STACK_NC = 20               # v3k: 20 candidates, as in v3i (50 gave no gain in v3j)
 # v3k.3: Lakshay's retrieval additions (from v3k.2) on top of the v3k.1 add-ons
