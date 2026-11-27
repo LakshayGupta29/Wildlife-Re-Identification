@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3f-stack'     # shows up in the output file name
+RUN_NAME = 'v3h-tuned'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -640,7 +640,7 @@ out = '/kaggle/working/submission.csv' if os.path.isdir('/kaggle/working') else 
 print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG), 'PCA_FIT', PCA_FIT, 'SIFT', (SIFT_K, SIFT_M, SIFT_THR, SIFT_BETA), 'MLP', (MLP_HIDDEN, MLP_ALPHA, MLP_ITERS, MLP_DIMS, MLP_W), 'RAW', (RAW_THR, RAW_CAP, RAW_W))
 sub.to_csv(out, index=False); print('wrote', out, sub.shape); print(sub.head())
 
-# ===== v3f: LambdaRank stacker over all signals (raw match, pseudo-new animals) =====
+# ===== v3f/v3h: LambdaRank stacker over all signals (raw match, pseudo-new animals), tuned and bagged in v3h =====
 # [Himanshu] v3f: a LightGBM LambdaRank model orders, for every query, its 20 best candidate animals plus a new_individual candidate.
 # It is trained on three matched validation splits (built to resemble the test), checked with identity-disjoint cross-validation,
 # and only used for the submission if it beats the plain score on that check; otherwise the v3e predictions above are kept.
@@ -679,17 +679,56 @@ def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
 # per-image descriptor quality: original norm, PCA reconstruction error, keypoint count
 _rawn = np.linalg.norm(feat_raw, axis=1); _rn = feat_raw / (_rawn[:, None] + 1e-12)
 _p256 = PCA(256, random_state=SEED).fit(_rn); _recon = np.linalg.norm(_rn - _p256.inverse_transform(_p256.transform(_rn)), axis=1)
+def _row(i): return row_of[str(i)]
 
+def all_scores(gal, query):
+    """the v3e score pieces for one gallery/query pair"""
+    res = identity_scores(gal, query, 'max'); inl = sift_inliers(gal, query, res); raw = raw_matches(gal, query, res); mlp = mlp_scores(gal, query)
+    score = with_raw(with_mlp(with_bonus(res, inl, SIFT_BETA, SIFT_THR), mlp, MLP_W), raw, STACK_RAW_W)
+    return score, res, inl, raw, mlp
 
+def decoy_support(Xq, top, tau_sp):
+    """pseudo-new animals: confidently-new queries grouped into clusters of 2+; per query, how far the best such animal beats its best known animal"""
+    conf = np.where(top < tau_sp)[0]; out = np.zeros(len(top))
+    if len(conf) < 3: return out
+    lab = fcluster(linkage(Xq[conf], 'average', metric='cosine'), t=DECOY_CUT, criterion='distance')
+    multi = np.bincount(lab)[lab] >= 2
+    if not multi.any(): return out
+    S = Xq @ Xq[conf].T; S[conf, np.arange(len(conf))] = -9          # a query never supports itself
+    dec = np.where(multi[None], S, -9).max(1)
+    return np.maximum(dec - top, 0)
 
+def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
+    """one row per (query, candidate) and one new_individual row per query"""
+    rows = []; Xg_all = X(gal); qcount = qid0
+    for sp, (qi, uniq, b) in score.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]; labs = gal['identity'].to_numpy()[gi]; order = np.argsort(labs, kind='stable')
+        _, start = np.unique(labs[order], return_index=True); ends = np.append(start[1:], len(labs))
+        Xg = Xg_all[gi][order]; Xgr = _rn[[_row(i) for i in gal['id'].to_numpy()[gi][order]]]; gview = gal['viewpoint'].fillna('missing').to_numpy()[gi][order]
+        Xq = X(query.iloc[qi]); Xqr = _rn[[_row(i) for i in query['id'].to_numpy()[qi]]]; qview = query['viewpoint'].fillna('missing').to_numpy()[qi]
+        S = Xq @ Xg.T; srt = [np.sort(S[:, s0:e0], 1)[:, ::-1] for s0, e0 in zip(start, ends)]
+        st = {n: np.stack([x[:, :kk].mean(1) for x in srt], 1) for n, kk in [('max', 1), ('top2', 2), ('top3', 3), ('top5', 5)]}
+        st['gap'] = np.stack([x[:, 0] - (x[:, 1] if x.shape[1] > 1 else x[:, 0] - 0.2) for x in srt], 1)
+        cen = np.add.reduceat(Xg, start, 0); cen /= np.linalg.norm(cen, axis=1, keepdims=True); st['cen'] = Xq @ cen.T
+        st['rawcos'] = np.maximum.reduceat(Xqr @ Xgr.T, start, axis=1); st['glob'] = res[sp][2]
+        nimg = np.diff(np.append(start, len(labs))); views = [set(gview[s0:e0]) for s0, e0 in zip(start, ends)]
+        rank = lambda a: np.argsort(np.argsort(-a, 1), 1); Rv, Rg, Rm = rank(b), rank(st['glob']), rank(mlp[sp])
+        dens = np.sort(S, 1)[:, -10:].mean(1); top = b.max(1); dec = decoy_support(Xq, top, tau[sp])
+        tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
+        for a in range(len(qi)):
+            o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
+            q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
+                     q_inl1=inl[sp][a].max(), q_raw1=raw[sp][a].max(), q_recon=_recon[r_], q_norm=_rawn[r_], q_nkp=len(SIFT_XY.get(str(qids[a]), [])), q_decoy=dec[a])
+            for c in np.argsort(-b[a])[:STACK_NC]:
+                rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
+                                 **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
+                                 nimg=np.log(nimg[c]), nview=len(views[c]), sameview=int(qview[a] in views[c]), mlp=mlp[sp][a, c], rank_mlp=Rm[a, c], inl=inl[sp][a, c], raw=raw[sp][a, c]))
+            rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual')))
+            qcount += 1
+    return pd.DataFrame(rows), qcount
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
                'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
-def new_ranker(seed=SEED):
-    return lgb.LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05, num_leaves=15, min_child_samples=40, subsample=0.8, subsample_freq=1,
-                          colsample_bytree=0.8, lambdarank_truncation_level=5, verbose=-1, random_state=seed)
-def fit_ranker(T):
-    T = T.sort_values('qid', kind='stable'); return new_ranker().fit(T[STACK_FEATS], T['lab'], group=T.groupby('qid', sort=False).size().to_numpy())
 def map_from(T, col):
     s = []
     for _, d in T.groupby('qid', sort=False):
@@ -711,20 +750,17 @@ TS = pd.concat(TS, ignore_index=True); print('ranker training rows', len(TS), '|
 TS['base'] = np.where(TS.is_new == 1, TS.sp.map({0: stack_tau['hyena'], 1: stack_tau['leopard']}), TS.v3b)
 TS['pred'] = 0.0; qg = TS.groupby('qid')['group'].first()
 for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
-    tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS])
+    tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
 cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
-for k in range(len(STACK_SEEDS)):
-    d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
-print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
 
 # --- [Himanshu] v3f: final ranker and test predictions ---
 if USE_STACK:
     ranker = fit_ranker(TS)
-    imp = pd.Series(ranker.booster_.feature_importance('gain'), index=STACK_FEATS); print('ranker feature importance (gain share):', (imp / imp.sum()).sort_values(ascending=False).round(3).head(8).to_dict())
+    imp = pd.Series(np.mean([m.booster_.feature_importance('gain') for m in ranker.models], 0), index=STACK_FEATS); print('ranker feature importance (gain share):', (imp / imp.sum()).sort_values(ascending=False).round(3).head(8).to_dict())
     test_parts = all_scores(train, test); TT, _ = stack_rows(train, test, *test_parts, stack_tau)
-    TT['pred'] = ranker.predict(TT[STACK_FEATS])
+    TT['pred'] = ranker.predict(TT[STACK_FEATS], TT['qid'])
     top5 = TT.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
     lists = top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list))
     stack_pred = [None] * len(test)
@@ -734,7 +770,7 @@ if USE_STACK:
     sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
     assert len(sub) == len(test) and sub['id'].is_unique
     assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
-    print('v3f: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
-    sub.to_csv(out, index=False); print('v3f wrote', out, sub.shape); print(sub.head())
+    print('v3h: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
+    sub.to_csv(out, index=False); print('v3h wrote', out, sub.shape); print(sub.head())
 else:
-    print('v3f: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
+    print('v3h: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
