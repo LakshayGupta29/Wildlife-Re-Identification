@@ -765,7 +765,9 @@ TS['pred'] = 0.0; qg = TS.groupby('qid')['group'].first()
 for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
     tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
 cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
-# >>> BHAWNA v3h part 1/1: per-split comparison printout -- Bhawna adds 3 line(s) here
+for k in range(len(STACK_SEEDS)):
+    d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
+print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
 
