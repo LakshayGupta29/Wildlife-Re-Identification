@@ -653,7 +653,7 @@ STACK_SEEDS = [0, 1, 2]     # matched validation splits used as training data fo
 STACK_NC = 20               # candidate animals per query (plus new_individual)
 STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
 DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
-# >>> LAKSHAY v3i part 1/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 1 line(s) here
+T2T_K, T2T_THR = 10, 0.1     # v3i: neighbours and similarity floor for the test-to-test propagated score
 
 def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
     """new animals: all their images. Known animals: a share `hold` of images held out, either whole near-duplicate groups or single images"""
@@ -715,7 +715,13 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
         nimg = np.diff(np.append(start, len(labs))); views = [set(gview[s0:e0]) for s0, e0 in zip(start, ends)]
         rank = lambda a: np.argsort(np.argsort(-a, 1), 1); Rv, Rg, Rm = rank(b), rank(st['glob']), rank(mlp[sp])
         dens = np.sort(S, 1)[:, -10:].mean(1); top = b.max(1); dec = decoy_support(Xq, top, tau[sp])
-        # >>> LAKSHAY v3i part 2/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 7 line(s) here
+        # [Himanshu] v3i: test-to-test evidence. EXP: best similarity to another query confidently assigned to this candidate;
+        # PROPS: the candidate's score averaged over the query's 10 most similar other queries (weights = similarity above 0.1)
+        SQ = Xq @ Xq.T; np.fill_diagonal(SQ, -9); conf = top >= tau[sp]; lab_q = b.argmax(1)
+        EXP = np.full(b.shape, -1.0)
+        for j in np.where(conf)[0]: EXP[:, lab_q[j]] = np.maximum(EXP[:, lab_q[j]], SQ[:, j])
+        nbr = np.argsort(-SQ, 1)[:, :T2T_K]; wq = np.take_along_axis(SQ, nbr, 1); wq = np.where(wq > T2T_THR, wq, 0)
+        wq = wq / np.maximum(wq.sum(1, keepdims=True), 1e-9); PROPS = np.einsum('qk,qkc->qc', wq, b[nbr])
         tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
         for a in range(len(qi)):
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
