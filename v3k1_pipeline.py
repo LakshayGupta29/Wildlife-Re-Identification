@@ -753,7 +753,32 @@ def addon_features(Xg, labs_o, gview, start, ends, Xq, qview, b, S, SQ, conf, la
         same = gview == qview[a]
         out['samev'][a] = np.maximum.reduceat(np.where(same, S[a], -1.0), start); out['diffv'][a] = np.maximum.reduceat(np.where(~same, S[a], -1.0), start)
     nn10 = np.argsort(-S, 1)[:, :10]; out['vote10'] = np.zeros(b.shape); np.add.at(out['vote10'], (np.repeat(np.arange(nq), 10), idg[nn10].ravel()), 1)
-    # >>> LAKSHAY v3k.1 part 1/1: CRC, exhaustive SIFT, test-to-test SIFT -- Lakshay adds 26 line(s) here
+    # collaborative representation: ridge reconstruction of the query from the photos of its 20 best candidates
+    Zg, Zq = Xg[:, :K_CRC_DIM], Xq[:, :K_CRC_DIM]
+    for a in range(nq):
+        cs = cand[a][:20]; cols, owner = [], []
+        for c in cs:
+            ph = start[c] + np.argsort(-(Zg[start[c]:ends[c]] @ Zq[a]))[:K_CRC_PHOTOS]; cols += list(ph); owner += [c] * len(ph)
+        Dm = Zg[cols].T; owner = np.array(owner); al = np.linalg.solve(Dm.T @ Dm + K_CRC_LAM * np.eye(Dm.shape[1]), Dm.T @ Zq[a])
+        for c in cs:
+            m = owner == c; out['crc_res'][a, c] = np.linalg.norm(Zq[a] - Dm[:, m] @ al[m]); out['crc_mass'][a, c] = np.abs(al[m]).sum() / (np.abs(al).sum() + 1e-9)
+    # exhaustive SIFT: top candidates against up to 10 of their photos
+    for a in range(nq):
+        for c in cand[a][:K_EX_TOP]:
+            ph = start[c] + np.argsort(-S[a, start[c]:ends[c]])[:K_EX_PHOTOS]; bi = br = 0
+            for p in ph:
+                bi = max(bi, match_pair(q_ids[a], g_ids[p])); br = max(br, RAW_CACHE.get((q_ids[a], g_ids[p]), 0))
+            out['ex_inl'][a, c] = bi; out['ex_raw'][a, c] = br
+    # test-to-test SIFT: keypoint matches with the 10 most similar other queries; support for the candidates those queries are confidently assigned to
+    out['qs_raw'] = np.zeros(b.shape); out['qs_inl'] = np.zeros(b.shape); out['qs_prop'] = b.copy()
+    nbq = np.argsort(-SQ, 1)[:, :K_QS_K]
+    for a in range(nq):
+        w = []
+        for j in nbq[a]:
+            n2 = match_pair(q_ids[a], q_ids[j]); n1 = RAW_CACHE.get((q_ids[a], q_ids[j]), 0); w.append(max(n2 - 3, 0))
+            if conf[j]: out['qs_raw'][a, lab_q[j]] = max(out['qs_raw'][a, lab_q[j]], n1); out['qs_inl'][a, lab_q[j]] = max(out['qs_inl'][a, lab_q[j]], n2)
+        w = np.array(w, float)
+        if w.sum() > 0: out['qs_prop'][a] = (w[:, None] * b[nbq[a]]).sum(0) / w.sum()
     return out
 
 def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
