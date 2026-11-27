@@ -48,3 +48,97 @@ Shares for this version: Himanshu 30, Varun 25, Lakshay 25, Bhawna 20.
 | Varun |  | |
 
 v3a-pcaall differs from v3a-sift only in the PCA fit (train and test descriptors, no labels used).
+
+## Version 3b (MLP embedding score)
+| Member | Part | Commits |
+|---|---|---|
+| Bhawna | v3b pipeline started from v3a-pcaall; MLP settings (hidden units, penalty, epochs, input dimensions, weights tried) | `1a3a9fd` |
+| Varun | `mlp_scores` (one MLPClassifier per species trained from scratch; hidden-layer similarity, best image blended with the identity centroid); `with_mlp`, the MLP weight grid and the per-species tau on the validation splits | `5311917` |
+| Lakshay | Final fit with SIFT bonus and MLP score, submission file, notebook `v3b-mlp-2026-11-23`, tag and release | `15df45a` |
+| Himanshu | Kaggle run and submission v3b-mlp-2026-11-23 (0.82554) | see the tag `v3b-mlp-2026-11-23` |
+
+`v3b_pipeline.py` at the tag `v3b-mlp-2026-11-23` is identical to the code of the Kaggle notebook version `v3b-mlp-2026-11-23`.
+
+## Version 3f (LambdaRank ranker)
+| Member | Part | Commits |
+|---|---|---|
+| Varun | Candidate feature table for the ranker | branch `v3f-stack-2026-11-24` |
+| Himanshu | LightGBM LambdaRank ranker on matched splits with identity-disjoint CV, final ranker; Kaggle run v3f (0.83393); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3f-stack-2026-11-24` |
+
+## Version 3h (tuned ranker)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | Tuned ranker (7 leaves) and 5-seed rank averaging | branch `v3h-tuned-2026-11-24` |
+| Bhawna | Per-split comparison printout | branch `v3h-tuned-2026-11-24` |
+| Himanshu | v3h started from the v3f code; Kaggle run v3h (0.83773); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3h-tuned-2026-11-24` |
+
+## Version 3i (test-to-test evidence)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | Test-to-test evidence (EXP, PROPS) | branch `v3i-t2t-2026-11-24` |
+| Varun | Use the ranker only if it beats the base score in CV | branch `v3i-t2t-2026-11-24` |
+| Himanshu | v3i started from the v3h code; Kaggle run v3i (0.84453); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3i-t2t-2026-11-24` |
+
+## Version 3k.1 (add-ons)
+| Member | Part | Commits |
+|---|---|---|
+| Varun | LDA projection, same/other-view matches, neighbour votes | branch `v3k.1-addons20-2026-11-24` |
+| Lakshay | CRC, exhaustive SIFT, test-to-test SIFT | branch `v3k.1-addons20-2026-11-24` |
+| Himanshu | Pair model and bagged ranker; Kaggle run v3k.1 (0.84913); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.1-addons20-2026-11-24` |
+
+## Version 3k.5 (shortlist specialist)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | Shortlist specialist (LightGBM) and its out-of-fold training | branch `v3k.5-shortlist-2026-11-25` |
+| Bhawna | Recall printout for the shortlist specialist | branch `v3k.5-shortlist-2026-11-25` |
+| Himanshu | Specialist candidates and features wired into the ranker; Kaggle run v3k.5 (0.85022); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.5-shortlist-2026-11-25` |
+
+## Version 3k.8b (geometry)
+| Member | Part | Commits |
+|---|---|---|
+| Varun | Keep the new_individual-first share inside the band | branch `v3k.8b-geometry-safe-2026-11-25` |
+| Himanshu | LNBNN keypoint index (faiss) and geometry-checked matches (RANSAC); Kaggle run v3k.8b (0.86089); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.8b-geometry-safe-2026-11-25` |
+
+## Version 3k.11 (RootSIFT)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | v3l graph features | branch `v3k.11-rootsift-2026-11-25` |
+| Varun | Verified twins among the test photos | branch `v3k.11-rootsift-2026-11-25` |
+| Bhawna | Validation-to-test shift report | branch `v3k.11-rootsift-2026-11-25` |
+| Himanshu | RootSIFT with mutual check, feature-group ablation; Kaggle run v3k.11 (0.86204); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.11-rootsift-2026-11-25` |
+
+## Version 3k.13 (hyena views)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | Hyena whole-animal evidence by photo type | branch `v3k.13-hyena-views-2026-11-26` |
+| Himanshu | v3k.13 started from the v3k.11 code; Kaggle run v3k.13 (0.86775); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.13-hyena-views-2026-11-26` |
+
+## Version 3k.14.2 (specialist check)
+| Member | Part | Commits |
+|---|---|---|
+| Varun | Specialist self-check | branch `v3k.14.2-hyena-rerank-specialist-check-2026-11-26` |
+| Bhawna | Specialist-check printout | branch `v3k.14.2-hyena-rerank-specialist-check-2026-11-26` |
+| Himanshu | Hyena re-ranker test with safety checks; Kaggle run v3k.14.2 (0.86805); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.14.2-hyena-rerank-specialist-check-2026-11-26` |
+
+## Version 3k.15 (five splits)
+| Member | Part | Commits |
+|---|---|---|
+| Bhawna | Five matched splits | branch `v3k.15-five-splits-2026-11-26` |
+| Himanshu | v3k.15 started from the v3k.14.2 code; Kaggle run v3k.15 (0.86943); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.15-five-splits-2026-11-26` |
+
+## Version 3k.16 (pass-2 sibling votes)
+| Member | Part | Commits |
+|---|---|---|
+| Lakshay | Eight matched splits | branch `v3k.16-sibling-pass2-8splits-2026-11-26` |
+| Bhawna | MLP weight 0.2 and pass-2 check 2 | branch `v3k.16-sibling-pass2-8splits-2026-11-26` |
+| Himanshu | Pass-2 sibling votes with CV check and test checks 1 and 3; Kaggle run v3k.16 (0.87925); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.16-sibling-pass2-8splits-2026-11-26` |
+
+## Version 3k.17 (saved artifacts, inference)
+| Member | Part | Commits |
+|---|---|---|
+| Varun | Pass-3 attempt with CV check (rejected by CV) | branch `v3k.17-train-8splits-2026-11-27` |
+| Bhawna | List the saved artifact files | branch `v3k.17-train-8splits-2026-11-27` |
+| Himanshu | Training notebook that saves the artifacts; Kaggle runs v3k.17 8 splits (0.87754), 5 splits (0.87590), t2t 5 splits (0.87631); inference notebook (0.87754, same score as the training run); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.17-train-8splits-2026-11-27` |
+
+## Use of AI assistance
+An AI coding agent helped Himanshu build the notebooks, run experiments and prepare the branches and these documents. Two agent-run experiments (a notebook run by Kaggle user leo039 and a merge of the v3k.15 and v3k.16 submissions) were done only for comparison and were never selected as final submissions. No test labels were assigned by hand, by inspection or by an agent.
