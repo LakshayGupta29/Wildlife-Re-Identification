@@ -1384,7 +1384,7 @@ if USE_SL:   # v3k.14: specialist self-check. In v3k.11 and v3k.13 the specialis
         tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred_nsl'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
     _d = [map_from(TS[TS.split == k], 'pred') - map_from(TS[TS.split == k], 'pred_nsl') for k in range(len(STACK_SEEDS))]
     _keep = min(_d) > 0 and (cv_stack - map_from(TS, 'pred_nsl')) >= 0.0005
-    # >>> BHAWNA v3k.14.2 part 1/1: specialist-check printout -- Bhawna adds 1 line(s) here
+    print(f'v3k.14 specialist features: with {cv_stack:.4f} | without {map_from(TS, "pred_nsl"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
     if _keep: STACK_FEATS = _all
     else: TS['pred'] = TS['pred_nsl']; cv_stack = map_from(TS, 'pred')
 USE_STACK = cv_stack > cv_base
