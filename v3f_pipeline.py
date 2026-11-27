@@ -17,13 +17,17 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3b-mlp'     # shows up in the output file name
+RUN_NAME = 'v3f-stack'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
 SIFT_RATIO = 0.8         # Lowe ratio test: best match must be this much closer than the second best
 SIFT_RANSAC_PX = 8.0     # RANSAC inlier distance in pixels
 SIFT_THR, SIFT_BETA = 3, 0.2   # bonus = BETA * min(max(inliers - THR, 0), 30) / 30 ; both are re-tuned on validation below
+# --- v3e: raw match bonus = good SIFT matches (ratio test + mutual check) counted BEFORE RANSAC; across viewpoints the
+#     head, legs and surroundings move differently, so RANSAC throws these matches away although they still carry identity ---
+RAW_THR, RAW_CAP = 5, 20                    # bonus = RAW_W * min(max(good matches - RAW_THR, 0), RAW_CAP) / RAW_CAP
+RAW_WEIGHTS = [0.0, 0.03, 0.06, 0.1]        # tried on validation below (0 = plain v3b)
 PCA_FIT = 'all'          # PCA is fitted on train and test descriptors together (as in v2c); no labels are used
 # PCA_DIM: how many PCA directions are kept (the descriptor has 2152 numbers; 2000 keeps more than 99% of the variance).
 # WHITEN_REG: small number added to every direction's variance before dividing, so tiny directions are not blown up.
@@ -88,7 +92,6 @@ feat = feat / (np.linalg.norm(feat, axis=1, keepdims=True) + 1e-12)
 def X(df): return feat[[row_of[str(i)] for i in df['id']]]
 print(train.shape, test.shape, feat.shape)
 
-
 def explore(train, test):
     """summary of the data, one small step at a time"""
     # step 1: images and identities per species in train
@@ -111,7 +114,6 @@ def explore(train, test):
     per_id.hist(bins=40); plt.xlabel('train images per identity'); plt.ylabel('identities'); plt.show()
     return per_id
 per_id = explore(train, test)
-
 
 def map5(preds, truth):
     tot = 0.0
@@ -223,6 +225,7 @@ print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median 
 # --- [Varun] match two images: ratio test + mutual check + RANSAC ---
 import cv2
 SIFT_CACHE = {}
+RAW_CACHE = {}   # v3e: good matches before RANSAC, filled by match_pair
 def match_pair(q_id, g_id):
     """number of RANSAC-consistent keypoint matches between two images (0 if something is missing)"""
     key = (q_id, g_id)
@@ -244,12 +247,14 @@ def match_pair(q_id, g_id):
         # step 4: mutual check: the gallery keypoint must also prefer this query keypoint
         mutual = sim.argmax(0)[two[:, 0]] == np.arange(len(a))
         keep = np.where(ratio_ok & mutual)[0]
+        RAW_CACHE[key] = len(keep)                                # v3e: count of good matches, kept for the raw match bonus
         # step 5: RANSAC: how many of the matches agree on one shift/rotation/scale between the two images
         if len(keep) >= 4:
             p = SIFT_XY[q_id][keep].astype(np.float32); r = SIFT_XY[g_id][two[keep, 0]].astype(np.float32)
             _, mask = cv2.estimateAffinePartial2D(p, r, method=cv2.RANSAC, ransacReprojThreshold=SIFT_RANSAC_PX, maxIters=500)
             inliers = int(mask.sum()) if mask is not None else 0
     SIFT_CACHE[key] = inliers
+    RAW_CACHE.setdefault(key, 0)
     return inliers
 
 # --- [Lakshay] which pairs get matched for one query ---
@@ -291,6 +296,32 @@ def sift_inliers(gal, query, res, k=None, m=None):
         out[sp] = inl
     return out
 
+# [Himanshu] v3e: raw match matrix, same pairs as sift_inliers (read from the cache filled there)
+def raw_matches(gal, query, res, k=None, m=None):
+    """for every species: matrix (queries x identities) with the most good matches (before RANSAC) among the checked images"""
+    k = SIFT_K if k is None else k; m = SIFT_M if m is None else m
+    out = {}
+    for sp, (qi, uniq, best) in res.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]
+        labs = gal['identity'].to_numpy()[gi]
+        order = np.argsort(labs, kind='stable'); labs_s = labs[order]
+        _, start = np.unique(labs_s, return_index=True); ends = np.append(start[1:], len(labs_s))
+        g_ids = gal['id'].astype(str).to_numpy()[gi][order]
+        q_ids = query['id'].astype(str).to_numpy()[qi]
+        sim = X(query.iloc[qi]) @ X(gal.iloc[gi[order]]).T
+        raw = np.zeros(best.shape, dtype=np.float32)
+        for a in range(len(qi)):
+            for j, cols in pick_pairs(best[a], sim[a], start, ends, k, m):
+                for c in cols:
+                    key = (q_ids[a], g_ids[c])
+                    if key not in RAW_CACHE: match_pair(*key)
+                    raw[a, j] = max(raw[a, j], RAW_CACHE[key])
+        out[sp] = raw
+    return out
+
+def with_raw(res, raw, w):
+    """same structure as res, with w * raw match bonus added to the score of every checked identity"""
+    return {sp: (qi, uniq, best + w * np.minimum(np.maximum(raw[sp] - RAW_THR, 0), RAW_CAP) / RAW_CAP) for sp, (qi, uniq, best) in res.items()}
 
 # ===== tau tuning, checks and error analysis =====
 # --- predict wrapper ---
@@ -575,8 +606,19 @@ print(mlp_table)
 MLP_W = float(mlp_table.sort_values('val MAP@5', ascending=False, kind='stable').iloc[0]['MLP weight'])
 print('chosen MLP weight:', MLP_W)
 res_mlp = [with_mlp(r, m, MLP_W) for r, m in zip(res_sift, mlp_val)]
+# --- [Himanshu] v3e: raw match bonus, weight tuned on the same validation splits ---
+raw_val = [raw_matches(g, v, r) for (g, v), r in zip(splits, res_plain)]
+rows = []
+for w in RAW_WEIGHTS:
+    sc, bt = pooled_score([with_raw(r, rw, w) for r, rw in zip(res_mlp, raw_val)], tau_grid_mlp)
+    rows.append((w, round(sc, 4), bt))
+raw_table = pd.DataFrame(rows, columns=['raw match weight', 'val MAP@5', 'tau per species'])
+print(raw_table)
+RAW_W = float(raw_table.sort_values('val MAP@5', ascending=False, kind='stable').iloc[0]['raw match weight'])
+print('chosen raw match weight:', RAW_W)
+res_final = [with_raw(r, rw, RAW_W) for r, rw in zip(res_mlp, raw_val)]
 taus4 = np.round(np.arange(0.0, 1.5001, 0.01), 2)
-best_tau4, tau_table4 = tune_tau(splits, res_mlp, taus4)
+best_tau4, tau_table4 = tune_tau(splits, res_final, taus4)
 print(tau_table4)
 
 # ===== final fit and submission file =====
@@ -585,14 +627,114 @@ res_test = identity_scores(train, test, 'max')
 t0 = time.time()
 inl_test = sift_inliers(train, test, res_test)
 print('SIFT inliers for the test queries in', round(time.time() - t0), 's')
+raw_test = raw_matches(train, test, res_test)
 mlp_test = mlp_scores(train, test)
 print('MLP scores for the test queries done in', round(time.time() - t0), 's')
-test_pred = rank_top5(with_mlp(with_bonus(res_test, inl_test, SIFT_BETA, SIFT_THR), mlp_test, MLP_W), len(test), best_tau4)
+test_pred = rank_top5(with_raw(with_mlp(with_bonus(res_test, inl_test, SIFT_BETA, SIFT_THR), mlp_test, MLP_W), raw_test, RAW_W), len(test), best_tau4)
 sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
 # format checks from the problem statement
 assert len(sub) == len(test) and sub['id'].is_unique
 assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
 print('share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
 out = '/kaggle/working/submission.csv' if os.path.isdir('/kaggle/working') else 'submission.csv'
-print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG), 'PCA_FIT', PCA_FIT, 'SIFT', (SIFT_K, SIFT_M, SIFT_THR, SIFT_BETA), 'MLP', (MLP_HIDDEN, MLP_ALPHA, MLP_ITERS, MLP_DIMS, MLP_W))
+print('config:', RUN_NAME, FEATURE_MODE, (PCA_DIM, WHITEN_REG), 'PCA_FIT', PCA_FIT, 'SIFT', (SIFT_K, SIFT_M, SIFT_THR, SIFT_BETA), 'MLP', (MLP_HIDDEN, MLP_ALPHA, MLP_ITERS, MLP_DIMS, MLP_W), 'RAW', (RAW_THR, RAW_CAP, RAW_W))
 sub.to_csv(out, index=False); print('wrote', out, sub.shape); print(sub.head())
+
+# ===== v3f: LambdaRank stacker over all signals (raw match, pseudo-new animals) =====
+# [Himanshu] v3f: a LightGBM LambdaRank model orders, for every query, its 20 best candidate animals plus a new_individual candidate.
+# It is trained on three matched validation splits (built to resemble the test), checked with identity-disjoint cross-validation,
+# and only used for the submission if it beats the plain score on that check; otherwise the v3e predictions above are kept.
+import lightgbm as lgb
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.cluster.hierarchy import linkage, fcluster
+from sklearn.model_selection import GroupKFold
+STACK_SEEDS = [0, 1, 2]     # matched validation splits used as training data for the ranker
+STACK_NC = 20               # candidate animals per query (plus new_individual)
+STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
+DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
+
+def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
+    """new animals: all their images. Known animals: a share `hold` of images held out, either whole near-duplicate groups or single images"""
+    r = np.random.default_rng(seed); vi, vl = [], []
+    for sp, g in train.groupby('species'):
+        idents = np.array(g['identity'].unique(), dtype=object); r.shuffle(idents); nn = int(round(new_frac * len(idents)))
+        for k, ident in enumerate(idents):
+            rows = g.index[g['identity'] == ident].to_numpy()
+            if k < nn: vi += list(rows); vl += ['new_individual'] * len(rows); continue
+            if len(rows) < 2: continue
+            target = hold * len(rows); held = []
+            if r.random() < single_share:
+                h = min(len(rows) - 1, max(1, int(round(target)))); held = list(r.choice(rows, h, replace=False))
+            else:
+                Z = X(train.loc[rows]); nc, lab = connected_components(csr_matrix((Z @ Z.T) > link), directed=False)
+                if nc < 2: continue
+                for c in r.permutation(nc)[:-1]:
+                    if len(held) >= target: break
+                    held += list(rows[lab == c])
+            vi += held; vl += [ident] * len(held)
+    v = train.loc[vi].copy(); v['truth'] = vl
+    return train.drop(index=vi).reset_index(drop=True), v.reset_index(drop=True)
+
+# per-image descriptor quality: original norm, PCA reconstruction error, keypoint count
+_rawn = np.linalg.norm(feat_raw, axis=1); _rn = feat_raw / (_rawn[:, None] + 1e-12)
+_p256 = PCA(256, random_state=SEED).fit(_rn); _recon = np.linalg.norm(_rn - _p256.inverse_transform(_p256.transform(_rn)), axis=1)
+
+
+
+
+STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
+               'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
+def new_ranker(seed=SEED):
+    return lgb.LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05, num_leaves=15, min_child_samples=40, subsample=0.8, subsample_freq=1,
+                          colsample_bytree=0.8, lambdarank_truncation_level=5, verbose=-1, random_state=seed)
+def fit_ranker(T):
+    T = T.sort_values('qid', kind='stable'); return new_ranker().fit(T[STACK_FEATS], T['lab'], group=T.groupby('qid', sort=False).size().to_numpy())
+def map_from(T, col):
+    s = []
+    for _, d in T.groupby('qid', sort=False):
+        lab = d.sort_values(col, ascending=False, kind='stable').head(5)['lab'].to_numpy(); h = np.where(lab == 1)[0]; s.append(1 / (h[0] + 1) if len(h) else 0)
+    return float(np.mean(s))
+
+# --- [Himanshu] v3f: training data from three matched splits ---
+t0 = time.time(); stack_splits = [matched_split(s) for s in STACK_SEEDS]; stack_parts = []
+for g_, v_ in stack_splits:
+    stack_parts.append(all_scores(g_, v_)); print('matched split scored in', round(time.time() - t0), 's | queries', len(v_), '| new share', round(float((v_.truth == 'new_individual').mean()), 3))
+stack_tau, _ = tune_tau(stack_splits, [p[0] for p in stack_parts], taus4, plot=False)
+print('tau on the matched splits (base score incl. raw match bonus):', stack_tau)
+TS, qc = [], 0
+for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
+    T_, qc = stack_rows(g_, v_, *p, stack_tau, truth=v_['truth'].to_numpy(), qid0=qc); T_['split'] = k; T_['group'] = v_['identity'].to_numpy()[T_['qrow'].to_numpy()]; TS.append(T_)
+TS = pd.concat(TS, ignore_index=True); print('ranker training rows', len(TS), '| queries', TS.qid.nunique())
+
+# --- [Himanshu] v3f: identity-disjoint cross-validation: ranker vs the base score with tau ---
+TS['base'] = np.where(TS.is_new == 1, TS.sp.map({0: stack_tau['hyena'], 1: stack_tau['leopard']}), TS.v3b)
+TS['pred'] = 0.0; qg = TS.groupby('qid')['group'].first()
+for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+    tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS])
+cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
+for k in range(len(STACK_SEEDS)):
+    d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
+print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
+USE_STACK = cv_stack > cv_base
+print('use the ranker for the submission:', USE_STACK)
+
+# --- [Himanshu] v3f: final ranker and test predictions ---
+if USE_STACK:
+    ranker = fit_ranker(TS)
+    imp = pd.Series(ranker.booster_.feature_importance('gain'), index=STACK_FEATS); print('ranker feature importance (gain share):', (imp / imp.sum()).sort_values(ascending=False).round(3).head(8).to_dict())
+    test_parts = all_scores(train, test); TT, _ = stack_rows(train, test, *test_parts, stack_tau)
+    TT['pred'] = ranker.predict(TT[STACK_FEATS])
+    top5 = TT.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
+    lists = top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list))
+    stack_pred = [None] * len(test)
+    for qrow, cands in zip(lists['qrow'], lists['cands']): stack_pred[qrow] = cands
+    assert all(p is not None for p in stack_pred)
+    test_pred = stack_pred
+    sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
+    assert len(sub) == len(test) and sub['id'].is_unique
+    assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
+    print('v3f: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
+    sub.to_csv(out, index=False); print('v3f wrote', out, sub.shape); print(sub.head())
+else:
+    print('v3f: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
