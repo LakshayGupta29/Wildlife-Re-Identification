@@ -743,7 +743,16 @@ def addon_features(Xg, labs_o, gview, start, ends, Xq, qview, b, S, SQ, conf, la
         pp = np.concatenate([pm.predict_proba(_pf(Xq[qa[i:i + 20000]], Xg[ga[i:i + 20000]]))[:, 1] for i in range(0, len(qa), 20000)])
         d = pd.DataFrame(dict(a=qa, c=ca, p=pp)).groupby(['a', 'c'])['p'].agg(['max', 'mean']).reset_index()
         out['pairmax'][d.a, d.c] = d['max']; out['pairmean'][d.a, d.c] = d['mean']
-    # >>> VARUN v3k.1 part 1/1: LDA projection, same/other-view matches, neighbour votes -- Varun adds 10 line(s) here
+    # LDA projection learned to separate the gallery animals
+    lda = LinearDiscriminantAnalysis(n_components=min(100, nid - 1)).fit(Xg[:, :300], idg); Lq = lda.transform(Xq[:, :300]); Lg = lda.transform(Xg[:, :300])
+    Lq /= np.linalg.norm(Lq, axis=1, keepdims=True); Lg /= np.linalg.norm(Lg, axis=1, keepdims=True); SL = Lq @ Lg.T
+    out['ldamax'] = np.maximum.reduceat(SL, start, axis=1); Lc = np.add.reduceat(Lg, start, 0); Lc /= np.linalg.norm(Lc, axis=1, keepdims=True); out['ldacen'] = Lq @ Lc.T
+    # best match among same-view and among other-view photos, and votes among the 10 nearest gallery photos
+    out['samev'] = np.full(b.shape, -1.0); out['diffv'] = np.full(b.shape, -1.0)
+    for a in range(nq):
+        same = gview == qview[a]
+        out['samev'][a] = np.maximum.reduceat(np.where(same, S[a], -1.0), start); out['diffv'][a] = np.maximum.reduceat(np.where(~same, S[a], -1.0), start)
+    nn10 = np.argsort(-S, 1)[:, :10]; out['vote10'] = np.zeros(b.shape); np.add.at(out['vote10'], (np.repeat(np.arange(nq), 10), idg[nn10].ravel()), 1)
     # >>> LAKSHAY v3k.1 part 1/1: CRC, exhaustive SIFT, test-to-test SIFT -- Lakshay adds 26 line(s) here
     return out
 
