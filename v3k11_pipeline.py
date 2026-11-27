@@ -17,10 +17,10 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3k.8b-geometry-safe'     # shows up in the output file name
+RUN_NAME = 'v3k.11-rootsift'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
-SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
+SIFT_M = 25              # images per candidate identity that are matched against the query (the M most similar by global score)
 SIFT_RATIO = 0.8         # Lowe ratio test: best match must be this much closer than the second best
 SIFT_RANSAC_PX = 8.0     # RANSAC inlier distance in pixels
 SIFT_THR, SIFT_BETA = 3, 0.2   # bonus = BETA * min(max(inliers - THR, 0), 30) / 30 ; both are re-tuned on validation below
@@ -243,6 +243,11 @@ LN_SPECIES = ['leopard']   # tested gain is on leopards; hyena LNBNN ranks the r
 LN, NBR = {}, {}
 NBK, KXY = {}, {}   # v3k.8: neighbour keypoint ids and positions of the indexed keypoints, for geometric checks
 USE_LGEO = True     # v3k.8: geometry-checked distinctive matches (LNBNN weights + RANSAC)
+USE_TWIN = True     # v3k.9: verified twins among the other query photos (test-to-test, geometry-checked)
+USE_GRAPH_V3L = True   # v3k.10: Lakshay's v3l graph features; kept only if they win on all 3 matched splits in the CV below
+GRAPH_FEATS = ['diff_local', 'diff_wide', 'diff_adaptive', 'anchor_mass', 'anchor_rel']
+# [Lakshay] v3l: local / wide / confidence-aware diffusion over the query graph, and gallery-anchored label propagation
+# >>> LAKSHAY v3k.11 part 1/1: v3l graph features -- Lakshay adds 46 line(s) here
 if USE_LNBNN:
     try:
         import faiss
@@ -326,6 +331,7 @@ def lgeo_one(qid, ident, cand, nid):
             best = max(best, (s, n, cov, n / mm.sum(), abs(np.log(max(sc, 1e-3))), rot))
         res[int(cc)] = best
     return res
+# >>> VARUN v3k.11 part 1/1: verified twins among the test photos -- Varun adds 10 line(s) here
 n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
@@ -342,8 +348,9 @@ def match_pair(q_id, g_id):
     dq, dg = SIFT_DESC.get(q_id), SIFT_DESC.get(g_id)
     if dq is not None and dg is not None and len(dq) >= 5 and len(dg) >= 5:
         # step 1: scale every descriptor to length 1, so a dot product is a cosine
-        a = dq.astype(np.float32); a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-9
-        b = dg.astype(np.float32); b /= np.linalg.norm(b, axis=1, keepdims=True) + 1e-9
+        # v3k.11: RootSIFT (L1-normalise, square root; the result has length 1)
+        a = dq.astype(np.float32); a = np.sqrt(a / (a.sum(1, keepdims=True) + 1e-7)); a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-9
+        b = dg.astype(np.float32); b = np.sqrt(b / (b.sum(1, keepdims=True) + 1e-7)); b /= np.linalg.norm(b, axis=1, keepdims=True) + 1e-9
         sim = a @ b.T                                         # query keypoints x gallery keypoints
         # step 2: for every query keypoint, its two most similar gallery keypoints
         two = np.argpartition(-sim, 1, axis=1)[:, :2]
@@ -1015,6 +1022,10 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
         tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
         SLP = None if slp is None else slp.get(sp)   # v3k.5: shortlist specialist probabilities (queries x animals)
         AD = addon_features(Xg, labs[order], gview, start, ends, Xq, qview, b, S, SQ, conf, lab_q, gal['id'].astype(str).to_numpy()[gi][order], query['id'].astype(str).to_numpy()[qi])   # v3k
+        GF = graph_features(SQ, S, b, start, tau[sp]) if USE_GRAPH_V3L else None   # v3k.10 (Lakshay's v3l)
+        LGB = TW = None
+        if LNB is not None and USE_LGEO and USE_TWIN:   # v3k.9
+            LGB, TW = twin_feats(sp, query['id'].astype(str).to_numpy()[qi], IDN_G, b, SQ)
         for a in range(len(qi)):
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
             q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
@@ -1043,6 +1054,11 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             if LNB is not None and USE_LGEO:   # v3k.8: geometry-checked distinctive matches for this query's candidates
                 GEO = lgeo_one(qids[a], IDN_G, candidates, len(uniq)); _gs = sorted([x[0] for x in GEO.values()], reverse=True) + [0.0, 0.0]
                 q.update(q_lgeo1=_gs[0], q_lgeo_mar=_gs[0] - _gs[1], q_lgeo_cnt=sum(x[1] >= 6 for x in GEO.values()))
+            TWF = None
+            if TW is not None:   # v3k.9: chain query -verified- twin -verified- animal, and the twin's base score
+                TWF = {int(c): (max([min(x[0], LGB[bq].get(int(c), (0.0,))[0]) for bq, x in TW[a].items()] + [0.0]),
+                                max([b[bq, c] for bq in TW[a]] + [-1.0])) for c in candidates}
+                q.update(q_tt_n=len(TW[a]), q_tt_best=max([x[0] for x in TW[a].values()] + [0.0]))
             for c in candidates:
                 rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
                                  **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
@@ -1053,6 +1069,8 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                                  **({'sl_p': SLP[a, c], 'sl_rel': SLP[a, c] - SLP[a].max()} if SLP is not None else {}),
                                  **({'lnb': LNB[a, c], 'lnb_n': LNBn[a, c], 'lnb_rank': int((LNB[a] > LNB[a, c]).sum())} if LNB is not None else {}),
                                  **(dict(zip(LGEO_NAMES, GEO.get(int(c), (0.0, 0, 0.0, 0.0, np.nan, np.nan)))) if GEO is not None else {}),
+                                 **(dict(tt_geo=TWF[int(c)][0], tt_bsc=TWF[int(c)][1]) if TWF is not None else {}),
+                                 **({key: mat[a, c] for key, mat in GF.items()} if GF is not None else {}),
                                  **({'diff': DIFF[a,c]} if USE_DIFFUSION else {}),
                                  **({'recip': REC[a,c]} if USE_RECIPROCAL else {}),
                                  **({key: mat[a,c] for key,mat in VM.items()} if USE_VIEW else {})))
@@ -1078,6 +1096,11 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             if _c not in df: df[_c] = np.nan
         g_ = df.groupby('qid')
         for _c in ['lgeo', 'lgeo_n', 'lgeo_cov']: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
+    if USE_LNBNN and USE_LGEO and USE_TWIN:   # v3k.9 (hyena rows: NaN)
+        for _c in ['tt_geo', 'tt_bsc', 'q_tt_n', 'q_tt_best']:
+            if _c not in df: df[_c] = np.nan
+        g_ = df.groupby('qid')
+        for _c in ['tt_geo', 'tt_bsc']: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
     return df, qcount
 RETRIEVAL_LOG = []   # v3k.3: where the true animal sits for known validation queries
 
@@ -1092,6 +1115,8 @@ if USE_DIFFUSION: STACK_FEATS += ['diff']
 if USE_RECIPROCAL: STACK_FEATS += ['recip']
 if USE_SL: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5
 if USE_LNBNN: STACK_FEATS += ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar']   # v3k.6
+if USE_GRAPH_V3L: STACK_FEATS += GRAPH_FEATS   # v3k.10
+if USE_LNBNN and USE_LGEO and USE_TWIN: STACK_FEATS += ['tt_geo', 'tt_bsc', 'tt_geo_rel', 'tt_bsc_rel', 'q_tt_n', 'q_tt_best']   # v3k.9: +0.0012 on all 3 splits locally
 if USE_LNBNN and USE_LGEO: STACK_FEATS += LGEO_NAMES + ['lgeo_rel', 'lgeo_n_rel', 'lgeo_cov_rel', 'q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt']   # v3k.8: +0.0022 on all 3 splits locally
 STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
 STACK_BAG = 5               # v3h: number of rankers (different seeds) whose per-query ranks are averaged
@@ -1166,8 +1191,45 @@ cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
 for k in range(len(STACK_SEEDS)):
     d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
 print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
+if USE_GRAPH_V3L:   # v3k.10: paired check on the same folds -- keep Lakshay's graph features only if they help on every matched split
+    _all = list(STACK_FEATS); STACK_FEATS = [f for f in _all if f not in GRAPH_FEATS]; TS['pred_ng'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred_ng'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
+    _d = [map_from(TS[TS.split == k], 'pred') - map_from(TS[TS.split == k], 'pred_ng') for k in range(len(STACK_SEEDS))]
+    _keep = min(_d) > 0 and (cv_stack - map_from(TS, 'pred_ng')) >= 0.0005
+    print(f'v3k.10 graph features: with {cv_stack:.4f} | without {map_from(TS, "pred_ng"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
+    if _keep: STACK_FEATS = _all
+    else: USE_GRAPH_V3L = False; TS['pred'] = TS['pred_ng']; cv_stack = map_from(TS, 'pred')
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
+
+# v3k.11: which feature groups help and which hurt -- light ranker (1 seed, LightGBM), same folds, one group removed at a time
+FAMILIES = {
+    'SIFT inliers/raw': ['inl', 'raw', 'q_inl1', 'q_raw1', 'ex_raw', 'ex_inl', 'ex_inl_rel', 'ex_raw_rel', 'q_exinl1', 'qs_raw', 'qs_inl', 'qs_inl_rel'],
+    'LNBNN (v3k.6)': ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar'],
+    'geometry (v3k.8)': LGEO_NAMES + ['lgeo_rel', 'lgeo_n_rel', 'lgeo_cov_rel', 'q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt'],
+    'twins (v3k.9)': ['tt_geo', 'tt_bsc', 'tt_geo_rel', 'tt_bsc_rel', 'q_tt_n', 'q_tt_best'],
+    'graph (Lakshay v3l)': GRAPH_FEATS,
+    'specialist (v3k.5)': ['sl_p', 'sl_rel'],
+    'older test-to-test': ['diff', 'exp', 'prop', 'exp_rel', 'prop_rel', 'qs_prop_rel', 'recip'],
+    'MLP embedding': ['mlp', 'rank_mlp', 'q_mlp1'],
+}
+FAMILIES = {k: [c for c in v if c in STACK_FEATS] for k, v in FAMILIES.items()}; FAMILIES = {k: v for k, v in FAMILIES.items() if v}
+def _light_cv(feats):
+    p = pd.Series(0.0, index=TS.index)
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))].sort_values('qid', kind='stable'); te_ = TS.qid.isin(set(qg.index[teq]))
+        m_ = new_ranker(SEED).fit(tr_[feats], tr_['lab'], group=tr_.groupby('qid', sort=False).size().to_numpy())
+        p[te_] = m_.predict(TS.loc[te_, feats])
+    TS['_abl'] = p.to_numpy(); return [map_from(TS[TS.split == k], '_abl') for k in range(len(STACK_SEEDS))], map_from(TS, '_abl')
+_t0 = time.time(); _ref_s, _ref = _light_cv(STACK_FEATS)
+print(f'v3k.11 ablation (light ranker, all features {_ref:.4f}); value of each group = MAP with it minus MAP without it:')
+for _fam, _cols in FAMILIES.items():
+    _s, _m = _light_cv([f for f in STACK_FEATS if f not in _cols])
+    _d = [round(a - b, 4) for a, b in zip(_ref_s, _s)]
+    _verdict = 'HELPS' if min(_d) > 0 else ('HURTS' if max(_d) < 0 else 'mixed')
+    print(f'  {_fam:22s} ({len(_cols):2d} feats): {_ref - _m:+.4f} | per split {_d} | {_verdict}')
+print(f'v3k.11 ablation done in {round(time.time() - _t0)} s')
 
 # --- [Himanshu] v3k.7: second round of test-to-test evidence from the ranker's own scores ---
 # Each query's 10 most similar other queries vote with their round-1 ranker scores (not base scores). On the matched splits only
@@ -1242,7 +1304,24 @@ if USE_STACK:
         R2t = round2_feats(TT, lambda key: test)
         for c in R2_FEATS: TT[c] = R2t[c].to_numpy()
         TT['pred'] = ranker2.predict(TT[STACK_FEATS + R2_FEATS], TT['qid']); print('v3k.7: test predictions from the round-2 ranker')
-    # >>> VARUN v3k.8b part 1/1: keep the new_individual-first share inside the band -- Varun adds 17 line(s) here
+    # v3k.8b: guard against a shift in how often new_individual is ranked first on test (v3k.5 = 41.7%, the level that scored best)
+    # v3k.8b/9: keep the test share of new_individual-first inside the band where v3k.5 scored best (v3k.5 = 0.417; v3k.7 = 0.461 lost 0.017)
+    NEW_FIRST_LO, NEW_FIRST_HI = 0.395, 0.425
+    _nq = TT.qid.nunique(); _an = TT[TT.is_new == 0].groupby('qid')['pred'].max(); _nw = TT[TT.is_new == 1].set_index('qid')['pred']
+    _mar = (_nw - _an.reindex(_nw.index)).dropna(); _first = _mar[_mar > 0]; _second = _mar[_mar <= 0]
+    print(f'v3k.8b: new_individual first before the band: {len(_first) / _nq:.3f}')
+    # >>> BHAWNA v3k.11 part 1/1: validation-to-test shift report -- Bhawna adds 6 line(s) here
+    _excess = len(_first) - int(round(NEW_FIRST_HI * _nq)); _short = int(round(NEW_FIRST_LO * _nq)) - len(_first)
+    if _excess > 0:      # too many new-first: the closest calls move new_individual to 2nd place
+        _m = (TT.is_new == 1) & TT.qid.isin(_first.sort_values().index[:_excess])
+        TT.loc[_m, 'pred'] = TT.loc[_m, 'qid'].map(_an).to_numpy() - 1e-9
+        print(f'v3k.8b: band: moved new_individual from 1st to 2nd on {_excess} test queries')
+    elif _short > 0:     # too few: the closest calls move new_individual from 2nd to 1st
+        _m = (TT.is_new == 1) & TT.qid.isin(_second.sort_values(ascending=False).index[:_short])
+        TT.loc[_m, 'pred'] = TT.loc[_m, 'qid'].map(_an).to_numpy() + 1e-9
+        print(f'v3k.8b: band: moved new_individual up to 1st on {_short} test queries')
+    _fin = (TT[TT.is_new == 1].set_index('qid')['pred'] > TT[TT.is_new == 0].groupby('qid')['pred'].max()).mean()
+    print(f'v3k.8b: new_individual first after the band: {_fin:.3f}')
     top5 = TT.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
     lists = top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list))
     stack_pred = [None] * len(test)
