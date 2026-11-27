@@ -1715,4 +1715,4 @@ except Exception as _e: print('v3k.17: could not copy submission.csv:', repr(_e)
 print('v3k.17: pass-2 artifacts saved in', round(time.time() - _t0), 's')
 
 # >>> VARUN v3k.17 part 1/1: pass-3 attempt with CV check -- Varun adds 62 line(s) here
-# >>> BHAWNA v3k.17 part 1/1: list the saved artifact files -- Bhawna adds 1 line(s) here
+print('v3k.17 files in', ART, ':', sorted(os.listdir(ART)))
