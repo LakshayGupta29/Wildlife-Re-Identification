@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3i-t2t'     # shows up in the output file name
+RUN_NAME = 'v3k.1-addons20'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -649,11 +649,11 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.model_selection import GroupKFold
-STACK_SEEDS = [0, 1, 2]     # matched validation splits used as training data for the ranker
-STACK_NC = 20               # candidate animals per query (plus new_individual)
+STACK_SEEDS = [0, 1, 2]     # v3k: three matched splits, as in v3i (5 splits gave no gain in v3j)
+STACK_NC = 20               # v3k: 20 candidates, as in v3i (50 gave no gain in v3j)
 STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
 DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
-# >>> LAKSHAY v3i part 1/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 1 line(s) here
+T2T_K, T2T_THR = 10, 0.1     # v3i: neighbours and similarity floor for the test-to-test propagated score
 
 def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
     """new animals: all their images. Known animals: a share `hold` of images held out, either whole near-duplicate groups or single images"""
@@ -699,6 +699,54 @@ def decoy_support(Xq, top, tau_sp):
     dec = np.where(multi[None], S, -9).max(1)
     return np.maximum(dec - top, 0)
 
+# [Himanshu] v3k: five extra evidence sources for the ranker, each small alone, +0.004 together in local identity-disjoint tests
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.ensemble import HistGradientBoostingClassifier
+K_PAIR_D1, K_PAIR_D2 = 300, 100            # pair model inputs: element-wise products / absolute differences of the first whitened dims
+K_CRC_DIM, K_CRC_LAM, K_CRC_PHOTOS = 200, 0.1, 10
+K_EX_TOP, K_EX_PHOTOS = 3, 10              # exhaustive SIFT: top 3 candidates, up to 10 photos each
+K_QS_K = 10                                # test-to-test SIFT: each query vs its 10 most similar other queries
+def _pf(A, B): return np.hstack([(A * B)[:, :K_PAIR_D1], np.abs(A - B)[:, :K_PAIR_D2], (A * B).sum(1, keepdims=True)])
+def train_pair_model(Xg, lab, vp, cap=30000):
+    """same-animal vs different-animal classifier on photo pairs: cross-view positives, viewpoint-matched negatives (gallery only)"""
+    rng = np.random.default_rng(SEED); vcode = {v_: k for k, v_ in enumerate(sorted(set(vp)))}; vc = np.array([vcode[x] for x in vp]); P = []
+    for _, ii in pd.Series(np.arange(len(lab))).groupby(lab):
+        ii = ii.to_numpy()
+        if len(ii) < 2: continue
+        a, b_ = np.triu_indices(len(ii), 1); m = vc[ii[a]] != vc[ii[b_]]
+        if m.any(): P.append(np.stack([ii[a][m], ii[b_][m]], 1))
+    if not P: return None
+    P = np.vstack(P)
+    if len(P) > cap: P = P[rng.choice(len(P), cap, replace=False)]
+    key = lambda x, y: (min(vc[x], vc[y]), max(vc[x], vc[y])); by_v = {k_: (np.where(vc == k_[0])[0], np.where(vc == k_[1])[0]) for k_ in set(key(a, b_) for a, b_ in P)}
+    N = np.zeros_like(P)
+    for t, (a, b_) in enumerate(P):
+        A_, B_ = by_v[key(a, b_)]
+        for _ in range(50):
+            x = rng.choice(A_); y = rng.choice(B_)
+            if lab[x] != lab[y]: break
+        N[t] = (x, y)
+    Xtr = np.vstack([_pf(Xg[P[:, 0]], Xg[P[:, 1]]), _pf(Xg[N[:, 0]], Xg[N[:, 1]])]); ytr = np.r_[np.ones(len(P)), np.zeros(len(N))]
+    return HistGradientBoostingClassifier(learning_rate=0.1, max_iter=200, max_depth=4, random_state=SEED).fit(Xtr, ytr)
+def addon_features(Xg, labs_o, gview, start, ends, Xq, qview, b, S, SQ, conf, lab_q, g_ids, q_ids):
+    """matrices (queries x identities): pair model, LDA, view-split, neighbour votes, CRC, exhaustive SIFT, test-to-test SIFT"""
+    nq, nid = b.shape; idg = np.repeat(np.arange(nid), np.diff(np.append(start, len(labs_o)))); cand = np.argsort(-b, 1)[:, :STACK_NC]
+    out = {n: np.full(b.shape, np.nan) for n in ['pairmax', 'pairmean', 'crc_res', 'crc_mass', 'ex_raw', 'ex_inl']}
+    # pair model on each candidate's 3 closest photos
+    pm = train_pair_model(Xg, labs_o, gview)
+    if pm is not None:
+        qa, ga, ca = [], [], []
+        for a in range(nq):
+            for c in cand[a]:
+                ph = start[c] + np.argsort(-S[a, start[c]:ends[c]])[:3]; qa += [a] * len(ph); ga += list(ph); ca += [c] * len(ph)
+        qa, ga, ca = np.array(qa), np.array(ga), np.array(ca)
+        pp = np.concatenate([pm.predict_proba(_pf(Xq[qa[i:i + 20000]], Xg[ga[i:i + 20000]]))[:, 1] for i in range(0, len(qa), 20000)])
+        d = pd.DataFrame(dict(a=qa, c=ca, p=pp)).groupby(['a', 'c'])['p'].agg(['max', 'mean']).reset_index()
+        out['pairmax'][d.a, d.c] = d['max']; out['pairmean'][d.a, d.c] = d['mean']
+    # >>> VARUN v3k.1 part 1/1: LDA projection, same/other-view matches, neighbour votes -- Varun adds 10 line(s) here
+    # >>> LAKSHAY v3k.1 part 1/1: CRC, exhaustive SIFT, test-to-test SIFT -- Lakshay adds 26 line(s) here
+    return out
+
 def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
     """one row per (query, candidate) and one new_individual row per query"""
     rows = []; Xg_all = X(gal); qcount = qid0
@@ -715,8 +763,15 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
         nimg = np.diff(np.append(start, len(labs))); views = [set(gview[s0:e0]) for s0, e0 in zip(start, ends)]
         rank = lambda a: np.argsort(np.argsort(-a, 1), 1); Rv, Rg, Rm = rank(b), rank(st['glob']), rank(mlp[sp])
         dens = np.sort(S, 1)[:, -10:].mean(1); top = b.max(1); dec = decoy_support(Xq, top, tau[sp])
-        # >>> LAKSHAY v3i part 2/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 7 line(s) here
+        # [Himanshu] v3i: test-to-test evidence. EXP: best similarity to another query confidently assigned to this candidate;
+        # PROPS: the candidate's score averaged over the query's 10 most similar other queries (weights = similarity above 0.1)
+        SQ = Xq @ Xq.T; np.fill_diagonal(SQ, -9); conf = top >= tau[sp]; lab_q = b.argmax(1)
+        EXP = np.full(b.shape, -1.0)
+        for j in np.where(conf)[0]: EXP[:, lab_q[j]] = np.maximum(EXP[:, lab_q[j]], SQ[:, j])
+        nbr = np.argsort(-SQ, 1)[:, :T2T_K]; wq = np.take_along_axis(SQ, nbr, 1); wq = np.where(wq > T2T_THR, wq, 0)
+        wq = wq / np.maximum(wq.sum(1, keepdims=True), 1e-9); PROPS = np.einsum('qk,qkc->qc', wq, b[nbr])
         tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
+        AD = addon_features(Xg, labs[order], gview, start, ends, Xq, qview, b, S, SQ, conf, lab_q, gal['id'].astype(str).to_numpy()[gi][order], query['id'].astype(str).to_numpy()[qi])   # v3k
         for a in range(len(qi)):
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
             q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
@@ -725,14 +780,25 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
                 rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
                                  **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
                                  nimg=np.log(nimg[c]), nview=len(views[c]), sameview=int(qview[a] in views[c]), mlp=mlp[sp][a, c], rank_mlp=Rm[a, c], inl=inl[sp][a, c], raw=raw[sp][a, c],
-                                 exp=EXP[a, c], prop=PROPS[a, c], exp_rel=EXP[a, c] - o[0], prop_rel=PROPS[a, c] - b[a, c]))
+                                 exp=EXP[a, c], prop=PROPS[a, c], exp_rel=EXP[a, c] - o[0], prop_rel=PROPS[a, c] - b[a, c],
+                                 **{n: AD[n][a, c] for n in ['pairmax', 'pairmean', 'ldamax', 'ldacen', 'samev', 'diffv', 'vote10', 'crc_res', 'crc_mass', 'ex_raw', 'ex_inl', 'qs_raw', 'qs_inl']},
+                                 qs_prop_rel=AD['qs_prop'][a, c] - b[a, c]))
             rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual')))
             qcount += 1
-    return pd.DataFrame(rows), qcount
+    df = pd.DataFrame(rows); g_ = df.groupby('qid')
+    # v3k: each candidate relative to the best candidate of the same query
+    df['pair_rel'] = df['pairmax'] - g_['pairmax'].transform('max'); df['q_pair1'] = g_['pairmax'].transform('max')
+    df['ex_inl_rel'] = df['ex_inl'] - g_['ex_inl'].transform('max'); df['ex_raw_rel'] = df['ex_raw'] - g_['ex_raw'].transform('max'); df['q_exinl1'] = g_['ex_inl'].transform('max')
+    df['crc_res_rel'] = g_['crc_res'].transform('min') - df['crc_res']; df['crc_mass_rel'] = df['crc_mass'] - g_['crc_mass'].transform('max')
+    df['qs_inl_rel'] = df['qs_inl'] - g_['qs_inl'].transform('max')
+    return df, qcount
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
                'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy',
-               'exp', 'prop', 'exp_rel', 'prop_rel']
+               'exp', 'prop', 'exp_rel', 'prop_rel',
+               'pairmax', 'pairmean', 'pair_rel', 'q_pair1', 'ldamax', 'ldacen', 'samev', 'diffv', 'vote10',
+               'ex_raw', 'ex_inl', 'ex_inl_rel', 'ex_raw_rel', 'q_exinl1', 'crc_res', 'crc_mass', 'crc_res_rel', 'crc_mass_rel',
+               'qs_raw', 'qs_inl', 'qs_inl_rel', 'qs_prop_rel']   # v3k
 STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
 STACK_BAG = 5               # v3h: number of rankers (different seeds) whose per-query ranks are averaged
 def new_ranker(seed=SEED):
@@ -772,7 +838,8 @@ cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
 for k in range(len(STACK_SEEDS)):
     d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
 print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
-# >>> VARUN v3i part 1/2: use the ranker only if it beats the base score in CV -- Varun adds 2 line(s) here
+USE_STACK = cv_stack > cv_base
+print('use the ranker for the submission:', USE_STACK)
 
 # --- [Himanshu] v3f: final ranker and test predictions ---
 if USE_STACK:
@@ -789,7 +856,7 @@ if USE_STACK:
     sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
     assert len(sub) == len(test) and sub['id'].is_unique
     assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
-    print('v3i: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
-    sub.to_csv(out, index=False); print('v3i wrote', out, sub.shape); print(sub.head())
+    print('v3k: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
+    sub.to_csv(out, index=False); print('v3k wrote', out, sub.shape); print(sub.head())
 else:
-    # >>> VARUN v3i part 2/2: use the ranker only if it beats the base score in CV -- Varun adds 1 line(s) here
+    print('v3k: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
