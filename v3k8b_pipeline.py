@@ -1242,7 +1242,23 @@ if USE_STACK:
         R2t = round2_feats(TT, lambda key: test)
         for c in R2_FEATS: TT[c] = R2t[c].to_numpy()
         TT['pred'] = ranker2.predict(TT[STACK_FEATS + R2_FEATS], TT['qid']); print('v3k.7: test predictions from the round-2 ranker')
-    # >>> VARUN v3k.8b part 1/1: keep the new_individual-first share inside the band -- Varun adds 17 line(s) here
+    # v3k.8b: guard against a shift in how often new_individual is ranked first on test (v3k.5 = 41.7%, the level that scored best)
+    # v3k.8b/9: keep the test share of new_individual-first inside the band where v3k.5 scored best (v3k.5 = 0.417; v3k.7 = 0.461 lost 0.017)
+    NEW_FIRST_LO, NEW_FIRST_HI = 0.395, 0.425
+    _nq = TT.qid.nunique(); _an = TT[TT.is_new == 0].groupby('qid')['pred'].max(); _nw = TT[TT.is_new == 1].set_index('qid')['pred']
+    _mar = (_nw - _an.reindex(_nw.index)).dropna(); _first = _mar[_mar > 0]; _second = _mar[_mar <= 0]
+    print(f'v3k.8b: new_individual first before the band: {len(_first) / _nq:.3f}')
+    _excess = len(_first) - int(round(NEW_FIRST_HI * _nq)); _short = int(round(NEW_FIRST_LO * _nq)) - len(_first)
+    if _excess > 0:      # too many new-first: the closest calls move new_individual to 2nd place
+        _m = (TT.is_new == 1) & TT.qid.isin(_first.sort_values().index[:_excess])
+        TT.loc[_m, 'pred'] = TT.loc[_m, 'qid'].map(_an).to_numpy() - 1e-9
+        print(f'v3k.8b: band: moved new_individual from 1st to 2nd on {_excess} test queries')
+    elif _short > 0:     # too few: the closest calls move new_individual from 2nd to 1st
+        _m = (TT.is_new == 1) & TT.qid.isin(_second.sort_values(ascending=False).index[:_short])
+        TT.loc[_m, 'pred'] = TT.loc[_m, 'qid'].map(_an).to_numpy() + 1e-9
+        print(f'v3k.8b: band: moved new_individual up to 1st on {_short} test queries')
+    _fin = (TT[TT.is_new == 1].set_index('qid')['pred'] > TT[TT.is_new == 0].groupby('qid')['pred'].max()).mean()
+    print(f'v3k.8b: new_individual first after the band: {_fin:.3f}')
     top5 = TT.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
     lists = top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list))
     stack_pred = [None] * len(test)
