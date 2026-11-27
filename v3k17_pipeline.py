@@ -1714,5 +1714,66 @@ try:
 except Exception as _e: print('v3k.17: could not copy submission.csv:', repr(_e))
 print('v3k.17: pass-2 artifacts saved in', round(time.time() - _t0), 's')
 
-# >>> VARUN v3k.17 part 1/1: pass-3 attempt with CV check -- Varun adds 62 line(s) here
+# ----- pass 3: neighbours vote again, now with the PASS-2 answers (local test: +0.0005 over pass 2, mixed) -----
+# Only if pass 2 was used. CV check (overall gain > 0, no split below -0.0005) + the same 3 test checks.
+# Writes submission_pass3.csv; submission.csv stays the pass-2 file. Any error -> pass 3 skipped, nothing else changes.
+USE_PASS3 = False
+try:
+    if USE_STACK and USE_SUP2 and 'pred_s2' in TS and 'pred_p2' in TT:
+        _t0 = time.time()
+        def _sup3(Tdf, qframe_of, col):
+            S = sup2_feats(Tdf, qframe_of, col=col); S.columns = [c.replace('s2_', 's3_') for c in S.columns]; return S
+        _S3 = _sup3(TS, lambda key: stack_splits[key[0]][1], 'pred_s2'); S3_FEATS = list(_S3.columns)
+        for c in S3_FEATS: TS[c] = _S3[c].to_numpy()
+        TS['pred_s3'] = 0.0
+        for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+            tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq]))
+            TS.loc[te_, 'pred_s3'] = fit_ranker_f(tr_, STACK_FEATS + S3_FEATS).predict(TS.loc[te_, STACK_FEATS + S3_FEATS], TS.loc[te_, 'qid'])
+        cv_s2_ = map_from(TS, 'pred_s2'); cv_s3 = map_from(TS, 'pred_s3')
+        _d3 = [map_from(TS[TS.split == k], 'pred_s3') - map_from(TS[TS.split == k], 'pred_s2') for k in range(len(STACK_SEEDS))]
+        _a, _ = _top_new(TS, 'pred_s2'); _b, _ = _top_new(TS, 'pred_s3'); S3_CHG_CV = float((_a != _b.reindex(_a.index)).mean())
+        _keep3 = (cv_s3 > cv_s2_) and (min(_d3) > -0.0005)
+        print(f'v3k.17 pass 3: pass 2 {cv_s2_:.4f} -> pass 3 {cv_s3:.4f} ({cv_s3 - cv_s2_:+.4f}) | per split', [round(x, 4) for x in _d3],
+              f'| top answer changed on {S3_CHG_CV:.3f} | keep: {_keep3} | {round(time.time() - _t0)} s')
+        if _keep3:
+            ranker_s3 = fit_ranker_f(TS, STACK_FEATS + S3_FEATS)
+            _S3t = _sup3(TT, lambda key: test, 'pred_p2')
+            for c in S3_FEATS: TT[c] = _S3t[c].to_numpy()
+            _p3 = ranker_s3.predict(TT[STACK_FEATS + S3_FEATS], TT['qid'])
+            _z = {c: abs(TT[c].mean() - TS[c].mean()) / (TS[c].std() + 1e-9) for c in S3_FEATS if TS[c].notna().any()}
+            _tt = TT[['qid', 'cand', 'is_new']].copy(); _tt['p2'] = TT['pred_p2'].to_numpy(); _tt['p3'] = _p3
+            _top2, _n2 = _top_new(_tt, 'p2'); _top3, _n3 = _top_new(_tt, 'p3'); _chg = float((_top2 != _top3.reindex(_top2.index)).mean())
+            print('v3k.17 pass-3 check 1 (shift):', {k: round(v, 2) for k, v in sorted(_z.items(), key=lambda kv: -kv[1])[:5]})
+            print(f'v3k.17 pass-3 check 2: new_individual first: pass 2 {_n2:.3f} | pass 3 {_n3:.3f}')
+            print(f'v3k.17 pass-3 check 3: top answer changed: cross-validation {S3_CHG_CV:.3f} | test {_chg:.3f}')
+            if (max(_z.values()) < 0.5) and (abs(_n3 - _n2) <= 0.03) and (_chg <= max(2 * S3_CHG_CV, S3_CHG_CV + 0.02)):
+                USE_PASS3 = True
+                T3 = TT.copy(); T3['pred'] = _p3
+                _nq = T3.qid.nunique(); _an = T3[T3.is_new == 0].groupby('qid')['pred'].max(); _nw = T3[T3.is_new == 1].set_index('qid')['pred']
+                _mar = (_nw - _an.reindex(_nw.index)).dropna(); _first = _mar[_mar > 0]; _second = _mar[_mar <= 0]
+                _excess = len(_first) - int(round(NEW_FIRST_HI * _nq)); _short = int(round(NEW_FIRST_LO * _nq)) - len(_first)
+                if _excess > 0:
+                    _m = (T3.is_new == 1) & T3.qid.isin(_first.sort_values().index[:_excess]); T3.loc[_m, 'pred'] = T3.loc[_m, 'qid'].map(_an).to_numpy() - 1e-9
+                elif _short > 0:
+                    _m = (T3.is_new == 1) & T3.qid.isin(_second.sort_values(ascending=False).index[:_short]); T3.loc[_m, 'pred'] = T3.loc[_m, 'qid'].map(_an).to_numpy() + 1e-9
+                _top5 = T3.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
+                _lists = _top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list)); _pred3 = [None] * len(test)
+                for _qr, _cs in zip(_lists['qrow'], _lists['cands']): _pred3[_qr] = _cs
+                assert all(p is not None for p in _pred3)
+                sub3 = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in _pred3]})
+                assert len(sub3) == len(test) and sub3['id'].is_unique and all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub3['predictions'])
+                _out3 = os.path.join(os.path.dirname(out) or '.', 'submission_pass3.csv'); sub3.to_csv(_out3, index=False); shutil.copy(_out3, f'{ART}/submission_pass3.csv')
+                print(f'v3k.17: all pass-3 checks passed -> wrote {_out3} | new_individual first {np.mean([p[0] == "new_individual" for p in _pred3]):.3f} | rows whose top answer differs from pass 2: {int((sub3.predictions.str.split().str[0] != sub.predictions.str.split().str[0]).sum())}')
+                joblib.dump({'ranker_s3': ranker_s3, 'S3_FEATS': S3_FEATS, 'S3_CHG_CV': S3_CHG_CV, 'USE_PASS3': True,
+                             'TS_STATS_S3': {c: (float(TS[c].mean()), float(TS[c].std())) for c in S3_FEATS}}, f'{ART}/v3k17_pass3.joblib', compress=3)
+                print('v3k.17: pass-3 artifacts saved')
+            else:
+                print('v3k.17: a pass-3 test check FAILED -> no pass-3 file; use submission.csv (pass 2)')
+        else:
+            print('v3k.17: pass 3 did not pass its CV check -> no pass-3 file; use submission.csv (pass 2)')
+    else:
+        print('v3k.17: pass 2 was not used, so pass 3 is skipped')
+except Exception as _e:
+    import traceback; traceback.print_exc()
+    print('v3k.17: pass 3 hit an error and was skipped -- submission.csv (pass 2) and the saved artifacts are unaffected:', repr(_e))
 print('v3k.17 files in', ART, ':', sorted(os.listdir(ART)))
