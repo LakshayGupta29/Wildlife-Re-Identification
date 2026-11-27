@@ -679,9 +679,13 @@ def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
 # per-image descriptor quality: original norm, PCA reconstruction error, keypoint count
 _rawn = np.linalg.norm(feat_raw, axis=1); _rn = feat_raw / (_rawn[:, None] + 1e-12)
 _p256 = PCA(256, random_state=SEED).fit(_rn); _recon = np.linalg.norm(_rn - _p256.inverse_transform(_p256.transform(_rn)), axis=1)
+# >>> VARUN v3f part 1/4: candidate feature table for the ranker -- Varun adds 1 line(s) here
 
+# >>> VARUN v3f part 2/4: candidate feature table for the ranker -- Varun adds 5 line(s) here
 
+# >>> VARUN v3f part 3/4: candidate feature table for the ranker -- Varun adds 10 line(s) here
 
+# >>> VARUN v3f part 4/4: candidate feature table for the ranker -- Varun adds 28 line(s) here
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
                'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
