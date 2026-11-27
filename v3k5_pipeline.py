@@ -1019,7 +1019,9 @@ if USE_SL:
     for trn, tst in GroupKFold(5).split(SLF, SLF['y'], SLF['grp']):
         SLF.loc[SLF.index[tst], 'p'] = sl_model(SLF.iloc[trn]).predict_proba(SLF.iloc[tst][SL_FEATS])[:, 1]
     SLP_SPLITS = [{sp: sl_matrix(d, (int(d.shape0.iloc[0]), int(d.shape1.iloc[0])), d['p'].to_numpy()) for sp, d in SLF[SLF.split == k].groupby('sp')} for k in range(len(stack_splits))]
-    # >>> BHAWNA v3k.5 part 1/1: recall printout for the shortlist specialist -- Bhawna adds 3 line(s) here
+    pos = SLF[SLF.y == 1].copy(); pos['r_sl'] = SLF.groupby(['split', 'sp', 'a'])['p'].rank(ascending=False, method='first').reindex(pos.index)
+    for sp, d in pos.groupby('sp'):
+        print(f'v3k.5 shortlist ({sp}, known queries whose animal is in the pool): top 20 by base {np.mean(d.r_b <= 20):.4f} | by specialist {np.mean(d.r_sl <= 20):.4f} | top 40: {np.mean(d.r_b <= 40):.4f} vs {np.mean(d.r_sl <= 40):.4f}')
     sl_final = sl_model(SLF)
 TS, qc = [], 0
 for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
