@@ -386,7 +386,31 @@ def twin_feats(sp, qids, ident_g, b, SQ, k_nb=20, min_inl=6):
     nbq = np.argsort(-SQ, 1)[:, :k_nb]
     TW = [{bq: x for bq, x in lgeo_one(qids[j], ident_q, nbq[j], len(qids)).items() if x[1] >= min_inl} for j in range(len(qids))]
     return LGB, TW
-# >>> LAKSHAY v3k.13 part 1/2: hyena whole-animal evidence by photo type -- Lakshay adds 25 line(s) here
+# v3k.13: whole-animal evidence by photo type (hyenas only). For every pair of views (left-right, frontleft-left, ...) learn from the
+# gallery's own labels how similar photos of the SAME animal are vs DIFFERENT animals; each gallery photo then gives a log-likelihood
+# ratio for the query, summed over all photos of an animal (contradicting photos subtract). Local CV: +0.0016 on all 3 splits (hyenas +0.0045).
+USE_LLR, LLR_SPECIES = True, ['hyena']
+LLR_BINS = np.linspace(-0.3, 1.0, 27)
+_LV = {'left', 'right', 'front', 'back', 'down', 'up', 'frontleft', 'frontright', 'backleft', 'backright'}
+def llr_feats(Xg, gid, gview, Xq, qview, S, n_animals):
+    gv = np.array([x if x in _LV else 'missing' for x in gview]); qv = np.array([x if x in _LV else 'missing' for x in qview])
+    SG = Xg @ Xg.T; iu = np.triu_indices(len(gid), 1); same = (gid[iu[0]] == gid[iu[1]]); sg = SG[iu]; H = {}
+    for a_ in sorted(set(gv) | set(qv)):
+        for b_ in sorted(set(gv) | set(qv)):
+            key = tuple(sorted((a_, b_)))
+            if key in H: continue
+            m = ((gv[iu[0]] == a_) & (gv[iu[1]] == b_)) | ((gv[iu[0]] == b_) & (gv[iu[1]] == a_))
+            hs = np.histogram(sg[m & same], LLR_BINS)[0] + 0.5; hd = np.histogram(sg[m & ~same], LLR_BINS)[0] + 0.5
+            H[key] = (np.log(hs / hs.sum()) - np.log(hd / hd.sum())) * min(1.0, (m & same).sum() / 30.0)
+    bi = np.clip(np.digitize(S, LLR_BINS) - 1, 0, len(LLR_BINS) - 2); L_ = np.zeros_like(S)
+    for qvv in set(qv):
+        rq = qv == qvv
+        for gvv in set(gv):
+            cg = gv == gvv; L_[np.ix_(rq, cg)] = H[tuple(sorted((qvv, gvv)))][bi[np.ix_(rq, cg)]]
+    Ls = np.zeros((len(Xq), n_animals)); Lmax = np.full((len(Xq), n_animals), -9.0); Lneg = np.zeros((len(Xq), n_animals))
+    for a in range(len(Xq)):
+        np.add.at(Ls[a], gid, np.clip(L_[a], -3, 3)); np.maximum.at(Lmax[a], gid, L_[a]); np.add.at(Lneg[a], gid, (L_[a] < -1.0).astype(float))
+    return {'llr_sum': Ls, 'llr_max': Lmax, 'llr_neg': Lneg}
 n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
@@ -1178,7 +1202,7 @@ if USE_RECIPROCAL: STACK_FEATS += ['recip']
 if USE_SL: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5
 if USE_LNBNN: STACK_FEATS += ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar']   # v3k.6
 if USE_GRAPH_V3L: STACK_FEATS += GRAPH_FEATS   # v3k.10
-# >>> LAKSHAY v3k.13 part 2/2: hyena whole-animal evidence by photo type -- Lakshay adds 1 line(s) here
+if USE_LLR: STACK_FEATS += ['llr_sum', 'llr_max', 'llr_neg', 'llr_sum_rel', 'llr_max_rel', 'llr_neg_rel']   # v3k.13
 if USE_LNBNN and USE_LGEO and USE_TWIN: STACK_FEATS += ['tt_geo', 'tt_bsc', 'tt_geo_rel', 'tt_bsc_rel', 'q_tt_n', 'q_tt_best']   # v3k.9: +0.0012 on all 3 splits locally
 if USE_LNBNN and USE_LGEO: STACK_FEATS += LGEO_NAMES + ['lgeo_rel', 'lgeo_n_rel', 'lgeo_cov_rel', 'q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt']   # v3k.8: +0.0022 on all 3 splits locally
 STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
