@@ -43,4 +43,4 @@ Notes
 
 Observations: the max over images beat the mean of the two best (0.775 vs 0.750 on four splits); a same-viewpoint bonus lowered the score and was dropped.
 
-**Final submissions selected on Kaggle:** `v3k.16-sibling-pass2-8splits-2026-11-26` (0.87925), `v3k.17-inference-2026-11-27` (0.87754) and `v3k.17-train-8splits-2026-11-27` (0.87754).
+**Final submissions selected on Kaggle:** `v3k.16-sibling-pass2-8splits-2026-11-26` (0.87925), `v3k.17-inference-2026-11-27` (0.87754) and `v3k.17-train-5splits-t2t-2026-11-27` (0.87631).
