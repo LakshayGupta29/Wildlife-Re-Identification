@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3k.15-five-splits'     # shows up in the output file name
+RUN_NAME = 'v3k.16-sibling-pass2-mlp02-8splits'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 25              # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -417,7 +417,13 @@ def llr_feats(Xg, gid, gview, Xq, qview, S, n_animals):
 #  - database-side augmentation (DBA, Google Landmark Retrieval winners): every descriptor averaged with its top-3 neighbours before matching
 #  - pair-model whole-animal evidence: a boosted same/different model on photo pairs (view-matched negatives), summed over an animal's photos
 # Local CV (3 matched splits, re-ranking only): hyena queries +0.0032; all queries +0.0010 (+0.0006 / +0.0013 / +0.0009), bootstrap over animals P(gain>0) = 0.985.
-USE_HYR, HYR_SPECIES = True, ['hyena']
+USE_HYR, HYR_SPECIES = False, ['hyena']   # v3k.16: off (v3k.14.2: 0.9262 -> 0.9262, -0.0000)
+# v3k.14.4: sibling support (candidate vs new). Diagnostic: of known leopards called new although they have 5+ photos incl. the same view,
+# 92% have another test photo of the same animal that IS matched correctly, but at similarity ~0.05 -- below the 0.1 threshold of the
+# test-to-test features. A rank-weighted vote of the 10 nearest queries, compared explicitly with their vote for new_individual:
+# local CV +0.0014 (+0.0016 / +0.0020 / +0.0006), bootstrap P(gain>0)=0.985; that slice 0.403 -> 0.442.
+USE_SUP, SUP_K = True, 10
+SUP_FEATS = ['sup_c', 'sup_new', 'sup_ratio', 'sup_diff', 'sup_topc', 'ratio_top1', 'ratio_lnb1', 'ratio_lgeo1']   # + RAPID-style second/best ratios (local: with them +0.0015, +0.0011 / +0.0019 / +0.0014)
 HYR_BASE = ['kr_jac', 'kr_fin', 'kr_cen', 'rev_rank', 'krec', 'dba_max', 'dba_cen']
 PV_BASE = ['pv_sum', 'pv_max', 'pv_mean', 'pv_samev_max', 'pv_neg']
 USE_PV = False   # pair-model evidence: +0.0005 with one random draw of negatives, -0.0001 with another -> left out (code kept for the report)
@@ -921,8 +927,9 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
 from sklearn.model_selection import GroupKFold
-# >>> BHAWNA v3k.15 part 1/1: five matched splits -- Bhawna adds 1 line(s) here
-                                  # training animals gave 0.9112 -> 0.9166 -> 0.9194, still rising). Splits 0-2 are the same as in v3k.14.
+# >>> LAKSHAY v3k.16 part 1/1: eight matched splits -- Lakshay adds 1 line(s) here
+# >>> BHAWNA v3k.16 part 1/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 1 line(s) here
+SL_AS_FEATURE = False   # v3k.16: specialist probability NOT a ranker feature (v3k.14.2: dropping it gave +0.0019, every split up); its candidates still join the union
 STACK_NC = 20               # v3k: 20 candidates, as in v3i (50 gave no gain in v3j)
 # v3k.3: Lakshay's retrieval additions (from v3k.2) on top of the v3k.1 add-ons
 # Experiment switches: set all False to recover the original stacker features/candidates.
@@ -981,7 +988,7 @@ def _row(i): return row_of[str(i)]
 def all_scores(gal, query):
     """the v3e score pieces for one gallery/query pair"""
     res = identity_scores(gal, query, 'max'); inl = sift_inliers(gal, query, res); raw = raw_matches(gal, query, res); mlp = mlp_scores(gal, query)
-    score = with_raw(with_mlp(with_bonus(res, inl, SIFT_BETA, SIFT_THR), mlp, MLP_W), raw, STACK_RAW_W)
+    score = with_raw(with_mlp(with_bonus(res, inl, SIFT_BETA, SIFT_THR), mlp, STACK_MLP_W), raw, STACK_RAW_W)   # v3k.16: STACK_MLP_W
     return score, res, inl, raw, mlp
 
 def decoy_support(Xq, top, tau_sp):
@@ -1144,6 +1151,15 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
         for j in np.where(conf)[0]: EXP[:, lab_q[j]] = np.maximum(EXP[:, lab_q[j]], SQ[:, j])
         nbr = np.argsort(-SQ, 1)[:, :T2T_K]; wq = np.take_along_axis(SQ, nbr, 1); wq = np.where(wq > T2T_THR, wq, 0)
         wq = wq / np.maximum(wq.sum(1, keepdims=True), 1e-9); PROPS = np.einsum('qk,qkc->qc', wq, b[nbr])
+        if USE_SUP:   # v3k.14.4: sibling support -- how strongly the query's 10 nearest other queries (weighted 1/rank, no similarity threshold)
+            # vote for each candidate (their top animal) vs for new_individual (their best base score below tau)
+            _nbS = np.argsort(-SQ, 1)[:, :SUP_K]; _wS = 1.0 / np.arange(1, SUP_K + 1); _topS = b.argmax(1); _newS = b.max(1) < tau[sp]
+            SUPM = np.zeros(b.shape); SUPN = np.zeros(len(qi))
+            for _i in range(len(qi)):
+                for _r, _j in enumerate(_nbS[_i]):
+                    if _newS[_j]: SUPN[_i] += _wS[_r]
+                    else: SUPM[_i, _topS[_j]] += _wS[_r]
+            SUPM /= _wS.sum(); SUPN /= _wS.sum(); SUPT = SUPM.max(1)
         # Mutual query graph: isolated queries retain their original scores.
         if USE_DIFFUSION:
             A = csr_matrix((wq.ravel(), (np.repeat(np.arange(len(qi)), nbr.shape[1]), nbr.ravel())), shape=(len(qi),len(qi)))
@@ -1192,6 +1208,7 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             LGB, TW = twin_feats(sp, query['id'].astype(str).to_numpy()[qi], IDN_G, b, SQ)
         for a in range(len(qi)):
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
+            _supq = dict(sup_new=float(SUPN[a]), sup_topc=float(SUPT[a])) if USE_SUP else {}   # v3k.14.4
             q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
                      q_inl1=inl[sp][a].max(), q_raw1=raw[sp][a].max(), q_recon=_recon[r_], q_norm=_rawn[r_], q_nkp=len(SIFT_XY.get(str(qids[a]), [])), q_decoy=dec[a])
             if LNB is not None: o_l = np.sort(LNB[a])[::-1]; q.update(q_lnb1=float(o_l[0]), q_lnb_mar=float(o_l[0] - (o_l[1] if len(o_l) > 1 else 0.0)))   # v3k.6
@@ -1230,6 +1247,7 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                                  exp=EXP[a, c], prop=PROPS[a, c], exp_rel=EXP[a, c] - o[0], prop_rel=PROPS[a, c] - b[a, c],
                                  **{n: AD[n][a, c] for n in ['pairmax', 'pairmean', 'ldamax', 'ldacen', 'samev', 'diffv', 'vote10', 'crc_res', 'crc_mass', 'ex_raw', 'ex_inl', 'qs_raw', 'qs_inl']},
                                  qs_prop_rel=AD['qs_prop'][a, c] - b[a, c],
+                                 **(dict(_supq, sup_c=SUPM[a, c], sup_ratio=(SUPM[a, c] + 0.05) / (SUPN[a] + 0.05), sup_diff=SUPM[a, c] - SUPN[a]) if USE_SUP else {}),   # v3k.14.4
                                  **({'sl_p': SLP[a, c], 'sl_rel': SLP[a, c] - SLP[a].max()} if SLP is not None else {}),
                                  **({'lnb': LNB[a, c], 'lnb_n': LNBn[a, c], 'lnb_rank': int((LNB[a] > LNB[a, c]).sum())} if LNB is not None else {}),
                                  **(dict(zip(LGEO_NAMES, GEO.get(int(c), (0.0, 0, 0.0, 0.0, np.nan, np.nan)))) if GEO is not None else {}),
@@ -1246,7 +1264,8 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                 if len(true_idx):
                     c = true_idx[0]
                     RETRIEVAL_LOG.append(dict(species=sp, view=('unknown' if qview[a]=='missing' else 'same' if qview[a] in views[c] else 'cross'), base_rank=int(Rv[a,c])+1, union_hit=int(c in candidates)))
-            rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual')))
+            rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual'),
+                             **(dict(_supq, sup_ratio=(SUPN[a] + 0.05) / (SUPT[a] + 0.05), sup_diff=SUPN[a] - SUPT[a]) if USE_SUP else {})))   # v3k.14.4
             qcount += 1
     df = pd.DataFrame(rows); g_ = df.groupby('qid')
     # v3k: each candidate relative to the best candidate of the same query
@@ -1273,6 +1292,10 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             if _c not in df: df[_c] = np.nan
         g_ = df.groupby('qid')
         for _c in HYR_BASE + PV_BASE: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
+    if USE_SUP:   # v3k.14.4: RAPID-style confidence -- second-best / best ratio per query, for the base score, LNBNN and geometry
+        for _s1, _m, _n in [('q_top1', 'q_mar', 'ratio_top1'), ('q_lnb1', 'q_lnb_mar', 'ratio_lnb1'), ('q_lgeo1', 'q_lgeo_mar', 'ratio_lgeo1')]:
+            if _s1 in df and _m in df: _v = df[_s1].astype(float); df[_n] = np.where(_v > 0, (_v - df[_m].astype(float)) / _v.where(_v != 0, np.nan), np.nan)
+            else: df[_n] = np.nan
     if USE_LNBNN and USE_LGEO and USE_TWIN:   # v3k.9 (hyena rows: NaN)
         for _c in ['tt_geo', 'tt_bsc', 'q_tt_n', 'q_tt_best']:
             if _c not in df: df[_c] = np.nan
@@ -1290,7 +1313,7 @@ STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2
 if USE_VIEW: STACK_FEATS += ['view_max','view_top2','view_cen','other_max','view_count']   # v3k.3
 if USE_DIFFUSION: STACK_FEATS += ['diff']
 if USE_RECIPROCAL: STACK_FEATS += ['recip']
-if USE_SL: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5
+if USE_SL and SL_AS_FEATURE: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5 (v3k.16: off)
 if USE_LNBNN: STACK_FEATS += ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar']   # v3k.6
 if USE_GRAPH_V3L: STACK_FEATS += GRAPH_FEATS   # v3k.10
 if USE_LLR: STACK_FEATS += ['llr_sum', 'llr_max', 'llr_neg', 'llr_sum_rel', 'llr_max_rel', 'llr_neg_rel']   # v3k.13
@@ -1378,7 +1401,7 @@ if USE_GRAPH_V3L:   # v3k.10: paired check on the same folds -- keep Lakshay's g
     print(f'v3k.10 graph features: with {cv_stack:.4f} | without {map_from(TS, "pred_ng"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
     if _keep: STACK_FEATS = _all
     else: USE_GRAPH_V3L = False; TS['pred'] = TS['pred_ng']; cv_stack = map_from(TS, 'pred')
-if USE_SL:   # v3k.14: specialist self-check. In v3k.11 and v3k.13 the specialist was the 2nd-largest ranker input (sl_p gain 0.17-0.23; 0.63 in v3k.7)
+if USE_SL and SL_AS_FEATURE:   # v3k.14: specialist self-check. In v3k.11 and v3k.13 the specialist was the 2nd-largest ranker input (sl_p gain 0.17-0.23; 0.63 in v3k.7)
     # yet removing it helped CV (-0.0005, -0.0009). Keep its two ranker features only if they help on every matched split (its candidates stay either way).
     _SLF_COLS = ['sl_p', 'sl_rel']; _all = list(STACK_FEATS); STACK_FEATS = [f for f in _all if f not in _SLF_COLS]; TS['pred_nsl'] = 0.0
     for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
@@ -1388,9 +1411,20 @@ if USE_SL:   # v3k.14: specialist self-check. In v3k.11 and v3k.13 the specialis
     print(f'v3k.14 specialist features: with {cv_stack:.4f} | without {map_from(TS, "pred_nsl"):.4f} | per split', [round(x, 4) for x in _d], '| keep:', _keep)
     if _keep: STACK_FEATS = _all
     else: TS['pred'] = TS['pred_nsl']; cv_stack = map_from(TS, 'pred')
+if USE_SUP:   # v3k.14.4: keep the sibling-support features only if they help overall and no split drops by more than 0.0005
+    for _c in SUP_FEATS:
+        if _c not in TS: TS[_c] = np.nan
+    _base_feats = list(STACK_FEATS); STACK_FEATS = _base_feats + SUP_FEATS; TS['pred_sup'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred_sup'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
+    _d = [map_from(TS[TS.split == k], 'pred_sup') - map_from(TS[TS.split == k], 'pred') for k in range(len(STACK_SEEDS))]
+    _g = map_from(TS, 'pred_sup') - cv_stack; _keep = _g > 0 and min(_d) > -0.0005
+    print(f'v3k.14.4 sibling-support features: without {cv_stack:.4f} | with {map_from(TS, "pred_sup"):.4f} ({_g:+.4f}) | per split', [round(x, 4) for x in _d], '| keep:', _keep)
+    if _keep: TS['pred'] = TS['pred_sup']; cv_stack = map_from(TS, 'pred')
+    else: STACK_FEATS = _base_feats; USE_SUP = False
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
-_s3 = TS[TS.split <= 2]; print(f'v3k.15: on matched splits 0-2 only (compare with the v3k.14 ranker after its specialist check): base {map_from(_s3, "base"):.4f} | ranker {map_from(_s3, "pred"):.4f}')
+_s3 = TS[TS.split <= 2]; print(f'v3k.16: on matched splits 0-2 only (compare with v3k.14.2 = 0.9262, v3k.14.4, v3k.15.2): base {map_from(_s3, "base"):.4f} | ranker {map_from(_s3, "pred"):.4f}')
 
 # v3k.11: which feature groups help and which hurt -- light ranker (1 seed, LightGBM), same folds, one group removed at a time
 FAMILIES = {
@@ -1412,14 +1446,16 @@ def _light_cv(feats):
         m_ = new_ranker(SEED).fit(tr_[feats], tr_['lab'], group=tr_.groupby('qid', sort=False).size().to_numpy())
         p[te_] = m_.predict(TS.loc[te_, feats])
     TS['_abl'] = p.to_numpy(); return [map_from(TS[TS.split == k], '_abl') for k in range(len(STACK_SEEDS))], map_from(TS, '_abl')
-_t0 = time.time(); _ref_s, _ref = _light_cv(STACK_FEATS)
-print(f'v3k.11 ablation (light ranker, all features {_ref:.4f}); value of each group = MAP with it minus MAP without it:')
-for _fam, _cols in FAMILIES.items():
+RUN_ABLATION = False   # v3k.16: diagnostic only, skipped to save time
+if RUN_ABLATION:
+  _t0 = time.time(); _ref_s, _ref = _light_cv(STACK_FEATS)
+  print(f'v3k.11 ablation (light ranker, all features {_ref:.4f}); value of each group = MAP with it minus MAP without it:')
+  for _fam, _cols in FAMILIES.items():
     _s, _m = _light_cv([f for f in STACK_FEATS if f not in _cols])
     _d = [round(a - b, 4) for a, b in zip(_ref_s, _s)]
     _verdict = 'HELPS' if min(_d) > 0 else ('HURTS' if max(_d) < 0 else 'mixed')
     print(f'  {_fam:22s} ({len(_cols):2d} feats): {_ref - _m:+.4f} | per split {_d} | {_verdict}')
-print(f'v3k.11 ablation done in {round(time.time() - _t0)} s')
+  print(f'v3k.11 ablation done in {round(time.time() - _t0)} s')
 
 # --- [Himanshu] v3k.7: second round of test-to-test evidence from the ranker's own scores ---
 # Each query's 10 most similar other queries vote with their round-1 ranker scores (not base scores). On the matched splits only
@@ -1474,6 +1510,59 @@ if USE_HYR:   # v3k.14: second ranker (all v3k.13 features + re-ranking evidence
     print(f'v3k.14 hyena ranker: all queries {cv_stack:.4f} -> {map_from(TS, "pred_c"):.4f} ({_gain:+.4f}) | per split', [round(x, 4) for x in _d], '| hyena queries per split', [round(x, 4) for x in _dh])
     USE_HYR = USE_STACK and _gain > 0 and min(_d) > -0.0005
     print('v3k.14 use the hyena ranker for the test:', USE_HYR)
+
+# --- [Himanshu] v3k.16: pass-2 sibling votes ---
+# After the ranker's first pass, each query's 10 nearest other queries (weights 1/rank, no similarity threshold) vote again,
+# now with the RANKER's top answer (an animal, or new_individual) instead of the base score's. Only the identity of each
+# neighbour's top answer is used, never its raw score, so the different score scale of the final model cannot leak in (v3k.7 lesson).
+# Local test on top of sibling + ratios: 0.9203 -> 0.9221 (+0.0017; splits +0.0007/+0.0021/+0.0025); a 4-point drift injected
+# into the first-pass new_individual share moved pass-2's share by only +0.006.
+USE_SUP2, S2_K = True, 10
+S2_BASE = ['s2_c', 's2_new', 's2_ratio', 's2_diff', 's2_topc']; S2_FEATS = S2_BASE + [c + '_rel' for c in S2_BASE]
+def sup2_feats(Tdf, qframe_of, col='pred'):
+    out = pd.DataFrame(np.nan, index=Tdf.index, columns=S2_BASE)
+    keys = ['split', 'sp'] if 'split' in Tdf.columns else ['sp']
+    w = 1.0 / np.arange(1, S2_K + 1); ws = w.sum()
+    for key, d in Tdf.groupby(keys):
+        top = d.sort_values(['qid', col], ascending=[True, False], kind='stable').groupby('qid', sort=False).head(1)
+        qids = top['qid'].to_numpy(); pos = {q: i for i, q in enumerate(qids)}
+        vote = [None if n == 1 else c for n, c in zip(top['is_new'].to_numpy(), top['cand'].to_numpy())]
+        Xq = X(qframe_of(key).iloc[top['qrow'].to_numpy()]); S = Xq @ Xq.T; np.fill_diagonal(S, -9)
+        nbr = np.argsort(-S, 1)[:, :S2_K]; sup = [dict() for _ in qids]; sn = np.zeros(len(qids))
+        for i in range(len(qids)):
+            for r, j in enumerate(nbr[i]):
+                if vote[j] is None: sn[i] += w[r]
+                else: sup[i][vote[j]] = sup[i].get(vote[j], 0.0) + w[r]
+        sn /= ws; tc = np.array([max(s.values()) / ws if s else 0.0 for s in sup])
+        qi = d['qid'].map(pos).to_numpy(); isn = d['is_new'].to_numpy() == 1; cand = d['cand'].to_numpy()
+        sc = np.array([np.nan if n else sup[i].get(c, 0.0) / ws for i, c, n in zip(qi, cand, isn)])
+        s_new, s_tc = sn[qi], tc[qi]
+        out.loc[d.index, 's2_new'] = s_new; out.loc[d.index, 's2_topc'] = s_tc
+        out.loc[d.index, 's2_c'] = np.where(isn, s_new, sc)
+        out.loc[d.index, 's2_ratio'] = np.where(isn, (s_new + 0.05) / (s_tc + 0.05), (sc + 0.05) / (s_new + 0.05))
+        out.loc[d.index, 's2_diff'] = np.where(isn, s_new - s_tc, sc - s_new)
+    for c in S2_BASE: out[c + '_rel'] = out[c] - out.groupby(Tdf['qid'])[c].transform('max')
+    return out
+def _top_new(df, col):
+    s_ = df.sort_values(['qid', col], ascending=[True, False], kind='stable').groupby('qid').head(1).set_index('qid')
+    return s_['cand'].where(s_['is_new'] == 0, 'new_individual'), float((s_['is_new'] == 1).mean())
+if USE_STACK and USE_SUP2:   # self-check 1 (cross-validation): same folds; keep only if overall gain > 0 and no split drops by more than 0.0005
+    _t0 = time.time(); _S2 = sup2_feats(TS, lambda key: stack_splits[key[0]][1])
+    for c in S2_FEATS: TS[c] = _S2[c].to_numpy()
+    TS['pred_s2'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq]))
+        TS.loc[te_, 'pred_s2'] = fit_ranker_f(tr_, STACK_FEATS + S2_FEATS).predict(TS.loc[te_, STACK_FEATS + S2_FEATS], TS.loc[te_, 'qid'])
+    _d = [map_from(TS[TS.split == k], 'pred_s2') - map_from(TS[TS.split == k], 'pred') for k in range(len(STACK_SEEDS))]
+    cv_s2 = map_from(TS, 'pred_s2'); _g = cv_s2 - cv_stack
+    _t1, _ = _top_new(TS, 'pred'); _t2, _ = _top_new(TS, 'pred_s2'); S2_CHG_CV = float((_t1 != _t2.reindex(_t1.index)).mean())
+    USE_SUP2 = _g > 0 and min(_d) > -0.0005
+    print(f'v3k.16 pass-2 sibling votes: ranker {cv_stack:.4f} -> pass 2 {cv_s2:.4f} ({_g:+.4f}) | per split', [round(x, 4) for x in _d],
+          f'| top answer changed on {S2_CHG_CV:.3f} of queries | keep: {USE_SUP2} | {round(time.time() - _t0)} s')
+    _s3 = TS[TS.split <= 2]; print(f'v3k.16: on matched splits 0-2 only: ranker {map_from(_s3, "pred"):.4f} | pass 2 {map_from(_s3, "pred_s2"):.4f}')
+    if USE_SUP2: CV_FINAL = cv_s2
+    else: print('v3k.16: pass 2 NOT used -> predictions from the first-pass ranker')
+
 if USE_STACK and USE_ROUND2:
     fold_of = {}
     for f_, (trq, teq) in enumerate(GroupKFold(5).split(qg, groups=qg.values)):   # same folds as the cross-validation above
@@ -1500,6 +1589,23 @@ if USE_STACK:
         SLP_TEST = {sp: sl_matrix(F, shape, sl_final.predict_proba(F[SL_FEATS])[:, 1]) for sp, (F, shape) in sl_feats(train, test, test_parts[0], test_parts[1], test_parts[4]).items()}
     TT, _ = stack_rows(train, test, *test_parts, stack_tau, slp=SLP_TEST)
     TT['pred'] = ranker.predict(TT[STACK_FEATS], TT['qid'])
+    if USE_SUP2:   # v3k.16: pass-2 sibling votes on the test -- used only if three safety checks pass, otherwise first-pass predictions exactly
+        ranker_s2 = fit_ranker_f(TS, STACK_FEATS + S2_FEATS)
+        _S2t = sup2_feats(TT, lambda key: test)
+        for c in S2_FEATS: TT[c] = _S2t[c].to_numpy()
+        _p2 = ranker_s2.predict(TT[STACK_FEATS + S2_FEATS], TT['qid'])
+        # check 1: validation -> test shift of the pass-2 features, in validation standard deviations
+        _z = {c: abs(TT[c].mean() - TS[c].mean()) / (TS[c].std() + 1e-9) for c in S2_FEATS if TS[c].notna().any()}
+        _zmax = max(_z.values())
+        # >>> BHAWNA v3k.16 part 2/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 3 line(s) here
+        # check 3: how often pass 2 changes the top answer on test vs in cross-validation
+        _chg = float((_top1 != _top2.reindex(_top1.index)).mean())
+        print('v3k.16 check 1: pass-2 feature shift (std units):', {k: round(v, 2) for k, v in sorted(_z.items(), key=lambda kv: -kv[1])[:5]})
+        # >>> BHAWNA v3k.16 part 3/3: MLP weight 0.2 and pass-2 check 2 -- Bhawna adds 1 line(s) here
+        print(f'v3k.16 check 3: top answer changed by pass 2: cross-validation {S2_CHG_CV:.3f} | test {_chg:.3f}')
+        _ok = (_zmax < 0.5) and (abs(_new2 - _new1) <= 0.03) and (_chg <= max(2 * S2_CHG_CV, S2_CHG_CV + 0.02))
+        if _ok: TT['pred'] = _p2; print(f'v3k.16: all checks passed -> test predictions from pass 2')
+        else: USE_SUP2 = False; print('v3k.16: a safety check FAILED -> pass 2 NOT used; predictions from the first-pass ranker (check 1 < 0.5, check 2 within 0.03, check 3 within 2x CV)')
     if USE_ROUND2:   # v3k.7: round-2 features from the round-1 test scores, then the round-2 ranker
         ranker2 = fit_ranker_f(TS, STACK_FEATS + R2_FEATS)
         R2t = round2_feats(TT, lambda key: test)
