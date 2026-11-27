@@ -331,7 +331,16 @@ def lgeo_one(qid, ident, cand, nid):
             best = max(best, (s, n, cov, n / mm.sum(), abs(np.log(max(sc, 1e-3))), rot))
         res[int(cc)] = best
     return res
-# >>> VARUN v3k.11 part 1/1: verified twins among the test photos -- Varun adds 10 line(s) here
+def twin_feats(sp, qids, ident_g, b, SQ, k_nb=20, min_inl=6):
+    """v3k.9: each query's verified score against its 20 best gallery animals, and its verified twins among its
+    20 most similar other query photos (same distinctive + position-checked matching, other queries as the classes)."""
+    qids = [str(x) for x in qids]
+    LGB = [lgeo_one(qids[j], ident_g, np.argsort(-b[j])[:20], b.shape[1]) for j in range(len(qids))]
+    ident_q = np.full(len(LN[sp]['ids']) + 1, -1, np.int64)
+    for j, qq in enumerate(qids): ident_q[LN[sp]['pos'][qq]] = j
+    nbq = np.argsort(-SQ, 1)[:, :k_nb]
+    TW = [{bq: x for bq, x in lgeo_one(qids[j], ident_q, nbq[j], len(qids)).items() if x[1] >= min_inl} for j in range(len(qids))]
+    return LGB, TW
 n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
