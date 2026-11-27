@@ -677,7 +677,17 @@ USE_RECIPROCAL = True
 DIFF_ALPHA, DIFF_STEPS = 0.4, 3
 RECIP_K = 15
 
-# >>> LAKSHAY v3k.5 part 1/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 11 line(s) here
+def reciprocal_scores(Xq, Xg, start):
+    # Sparse reciprocal-neighbour Jaccard similarity, without dense all-pairs Jaccard.
+    Z = np.concatenate([Xq, Xg]); N = len(Z); k = min(RECIP_K, N-1)
+    sim = Z @ Z.T; np.fill_diagonal(sim, -np.inf)
+    nn = np.argpartition(-sim, k-1, axis=1)[:, :k]; del sim
+    A = csr_matrix((np.ones(N*k, dtype=np.float32), (np.repeat(np.arange(N), k), nn.ravel())), shape=(N,N))
+    A = A.multiply(A.T).tocsr(); A.setdiag(1); A.eliminate_zeros()
+    degree = np.asarray(A.sum(1)).ravel()
+    inter = (A[:len(Xq)] @ A[len(Xq):].T).toarray()
+    jac = inter / np.maximum(degree[:len(Xq),None] + degree[None,len(Xq):] - inter, 1)
+    return np.maximum.reduceat(jac, start, axis=1)
 STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
 DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
 T2T_K, T2T_THR = 10, 0.1     # v3i: neighbours and similarity floor for the test-to-test propagated score
@@ -815,9 +825,37 @@ def addon_features(Xg, labs_o, gview, start, ends, Xq, qview, b, S, SQ, conf, la
 # coverage, ranks); its top SL_UNION_K animals join the candidate union and its probability is a ranker feature.
 SL_POOL = 150
 SL_FEATS = ['b', 'lda', 'mlp', 'glob', 'samev', 'diffv', 'r_b', 'r_lda', 'r_mlp', 'r_glob', 'r_fus', 'nimg', 'nview', 'has_view', 'q_top1']
-# >>> LAKSHAY v3k.5 part 2/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 26 line(s) here
-# >>> LAKSHAY v3k.5 part 3/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 3 line(s) here
-# >>> LAKSHAY v3k.5 part 4/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 2 line(s) here
+def sl_feats(gal, query, score, res, mlp, truth=None):
+    """per species: (query index, candidate index, features, label) for the SL_POOL best animals of the base+LDA fusion"""
+    out = {}; Xg_all = X(gal)
+    for sp, (qi, uniq, b) in score.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]; labs = gal['identity'].to_numpy()[gi]; order = np.argsort(labs, kind='stable')
+        _, start = np.unique(labs[order], return_index=True); nid = len(start); idg = np.repeat(np.arange(nid), np.diff(np.append(start, len(labs))))
+        Xg = Xg_all[gi][order]; Xq = X(query.iloc[qi]); gview = gal['viewpoint'].fillna('missing').to_numpy()[gi][order]; qview = query['viewpoint'].fillna('missing').to_numpy()[qi]
+        S = Xq @ Xg.T
+        lda = LinearDiscriminantAnalysis(n_components=min(100, nid - 1)).fit(Xg[:, :300], idg); Lq = lda.transform(Xq[:, :300]); Lg = lda.transform(Xg[:, :300])
+        Lq /= np.linalg.norm(Lq, axis=1, keepdims=True); Lg /= np.linalg.norm(Lg, axis=1, keepdims=True)
+        Lc = np.add.reduceat(Lg, start, 0); Lc /= np.linalg.norm(Lc, axis=1, keepdims=True); LD = np.maximum.reduceat(Lq @ Lg.T, start, axis=1) + 0.5 * (Lq @ Lc.T)
+        samev = np.full(b.shape, -1.0); diffv = np.full(b.shape, -1.0)
+        for v in np.unique(qview):
+            qq = np.flatnonzero(qview == v); m_same = gview == v
+            samev[qq] = np.maximum.reduceat(np.where(m_same[None], S[qq], -1.0), start, axis=1); diffv[qq] = np.maximum.reduceat(np.where(~m_same[None], S[qq], -1.0), start, axis=1)
+        nimg = np.bincount(idg, minlength=nid); nview = np.array([len(set(gview[idg == c])) for c in range(nid)])
+        rk = lambda a: np.argsort(np.argsort(-a, 1), 1) + 1
+        rb, rl, rm, rg = rk(b), rk(LD), rk(mlp[sp]), rk(res[sp][2]); rf = rk(1 / (60 + rb) + 1 / (60 + rl))
+        qa, ca = np.where(rf <= min(SL_POOL, nid))
+        F = pd.DataFrame(dict(b=b[qa, ca], lda=LD[qa, ca], mlp=mlp[sp][qa, ca], glob=res[sp][2][qa, ca], samev=samev[qa, ca], diffv=diffv[qa, ca],
+                              r_b=rb[qa, ca], r_lda=rl[qa, ca], r_mlp=rm[qa, ca], r_glob=rg[qa, ca], r_fus=rf[qa, ca], nimg=nimg[ca], nview=nview[ca],
+                              has_view=(samev[qa, ca] > -1).astype(int), q_top1=b.max(1)[qa]))
+        F['a'] = qa; F['c'] = ca; F['sp'] = sp
+        if truth is not None: F['y'] = (uniq[ca] == truth[qi][qa]).astype(int); F['grp'] = query['identity'].to_numpy()[qi][qa]
+        out[sp] = (F, b.shape)
+    return out
+def sl_model(F):
+    return lgb.LGBMClassifier(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=50, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+                              verbose=-1, random_state=SEED).fit(F[SL_FEATS], F['y'])
+def sl_matrix(F, shape, p):
+    M_ = np.zeros(shape); M_[F['a'].to_numpy(), F['c'].to_numpy()] = p; return M_
 
 def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, slp=None):
     """one row per (query, candidate) and one new_individual row per query"""
@@ -972,10 +1010,17 @@ for g_, v_ in stack_splits:
 stack_tau, _ = tune_tau(stack_splits, [p[0] for p in stack_parts], taus4, plot=False)
 print('tau on the matched splits (base score incl. raw match bonus):', stack_tau)
 # --- [Himanshu] v3k.5: shortlist specialist, out-of-fold on the matched splits (grouped by animal), then one model on all splits for the test ---
-# >>> LAKSHAY v3k.5 part 5/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 8 line(s) here
-    # >>> LAKSHAY v3k.5 part 6/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 1 line(s) here
+SLP_SPLITS = [None] * len(stack_splits); sl_final = None
+if USE_SL:
+    SLF = []
+    for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
+        for sp, (F, shape) in sl_feats(g_, v_, p[0], p[1], p[4], truth=v_['truth'].to_numpy()).items(): F['split'] = k; F['shape0'] = shape[0]; F['shape1'] = shape[1]; SLF.append(F)
+    SLF = pd.concat(SLF, ignore_index=True); SLF['p'] = 0.0
+    for trn, tst in GroupKFold(5).split(SLF, SLF['y'], SLF['grp']):
+        SLF.loc[SLF.index[tst], 'p'] = sl_model(SLF.iloc[trn]).predict_proba(SLF.iloc[tst][SL_FEATS])[:, 1]
+    SLP_SPLITS = [{sp: sl_matrix(d, (int(d.shape0.iloc[0]), int(d.shape1.iloc[0])), d['p'].to_numpy()) for sp, d in SLF[SLF.split == k].groupby('sp')} for k in range(len(stack_splits))]
     # >>> BHAWNA v3k.5 part 1/1: recall printout for the shortlist specialist -- Bhawna adds 3 line(s) here
-    # >>> LAKSHAY v3k.5 part 7/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 1 line(s) here
+    sl_final = sl_model(SLF)
 TS, qc = [], 0
 for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
     T_, qc = stack_rows(g_, v_, *p, stack_tau, truth=v_['truth'].to_numpy(), qid0=qc, slp=SLP_SPLITS[k]); T_['split'] = k; T_['group'] = v_['identity'].to_numpy()[T_['qrow'].to_numpy()]; TS.append(T_)
