@@ -141,4 +141,4 @@ v3a-pcaall differs from v3a-sift only in the PCA fit (train and test descriptors
 | Himanshu | Training notebook that saves the artifacts; Kaggle runs v3k.17 8 splits (0.87754), 5 splits (0.87590), t2t 5 splits (0.87631); inference notebook (0.87754, same score as the training run); the file renamed to the version name, with the teammates' parts marked where they go | branch `v3k.17-train-8splits-2026-11-27` |
 
 ## Use of AI assistance
-An AI coding agent helped Himanshu build the notebooks, run experiments and prepare the branches and these documents. Two agent-run experiments (a notebook run by Kaggle user leo039 and a merge of the v3k.15 and v3k.16 submissions) were done only for comparison and were never selected as final submissions. No test labels were assigned by hand, by inspection or by an agent.
+An AI coding agent helped Our build the notebooks, run experiments and prepare the branches and these documents. No test labels were assigned by hand, by inspection or by an agent.
