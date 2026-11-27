@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3k.5-shortlist'     # shows up in the output file name
+RUN_NAME = 'v3k.8b-geometry-safe'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -232,6 +232,100 @@ def load_sift(data_dir):
     return desc, xy
 
 SIFT_DESC, SIFT_XY = load_sift(DATA_DIR)
+
+# [Himanshu] v3k.6: LNBNN (HotSpotter-style) keypoint index. Every RootSIFT keypoint of every photo looks up its nearest keypoints
+# among all photos of its species (faiss IVF); an animal gets credit when its keypoint is much closer than the background
+# (the next non-matching neighbour). Independent of the global descriptor; used as ranker, specialist and union features.
+import time
+USE_LNBNN, LNB_K = True, 15
+LN_KQ, LN_K, LN_NPROBE, LN_SUB = 30, 5, 8, 250
+LN_SPECIES = ['leopard']   # tested gain is on leopards; hyena LNBNN ranks the right animal first only ~39% of the time
+LN, NBR = {}, {}
+NBK, KXY = {}, {}   # v3k.8: neighbour keypoint ids and positions of the indexed keypoints, for geometric checks
+USE_LGEO = True     # v3k.8: geometry-checked distinctive matches (LNBNN weights + RANSAC)
+if USE_LNBNN:
+    try:
+        import faiss
+    except ImportError:
+        try:
+            import subprocess, sys, glob
+            _whl = sorted(glob.glob('/kaggle/input/**/faiss_cpu*.whl', recursive=True))
+            if _whl:   # offline: wheel uploaded as a Kaggle dataset
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-index', '--no-deps', _whl[-1]], check=True, timeout=300); print('v3k.6: faiss installed offline from', _whl[-1])
+            else:      # online: needs Internet = On
+                subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--retries', '0', '--timeout', '10', 'faiss-cpu'], check=True, timeout=120)
+            import faiss
+        except Exception as _e:
+            USE_LNBNN = False
+            print('v3k.6: faiss is not available (no internet for pip?) -> LNBNN switched off, the rest of the pipeline runs unchanged |', type(_e).__name__)
+if USE_LNBNN:
+    _rs = lambda d: (lambda x: np.sqrt(x / (x.sum(1, keepdims=True) + 1e-7)))(d.astype(np.float32))
+    _all = pd.concat([train[['id', 'species']], test[['id', 'species']]]); _t0 = time.time(); _rng = np.random.default_rng(SEED)
+    for _sp in LN_SPECIES:
+        ids_sp = [str(i) for i in _all.loc[_all.species == _sp, 'id']]; pos = {i: k for k, i in enumerate(ids_sp)}
+        have = [i for i in ids_sp if SIFT_DESC.get(i) is not None and len(SIFT_DESC[i])]
+        Dx, own, kxy = [], [], []
+        for i in have:
+            d = SIFT_DESC[i]; sel = _rng.choice(len(d), min(LN_SUB, len(d)), replace=False); Dx.append(_rs(d[sel])); own.append(np.full(len(sel), pos[i], np.int32)); kxy.append(SIFT_XY[i][sel].astype(np.float32))
+        Dx = np.vstack(Dx).astype(np.float32); own = np.concatenate(own); KXY[_sp] = np.vstack(kxy)
+        index = faiss.IndexIVFFlat(faiss.IndexFlatL2(128), 128, min(2048, max(64, len(Dx) // 400)))
+        index.train(Dx[_rng.choice(len(Dx), min(len(Dx), 200000), replace=False)]); index.add(Dx); index.nprobe = LN_NPROBE
+        for c0 in range(0, len(have), 300):
+            chunk = have[c0:c0 + 300]; Qd = [_rs(SIFT_DESC[i]) for i in chunk]; bnd = np.cumsum([0] + [len(x) for x in Qd])
+            dist, nb_ = index.search(np.vstack(Qd).astype(np.float32), LN_KQ)
+            img = np.where(nb_ >= 0, own[np.maximum(nb_, 0)], -1).astype(np.int32); dist = np.sqrt(np.maximum(dist, 0)).astype(np.float32)
+            for j, i in enumerate(chunk): NBR[i] = (img[bnd[j]:bnd[j + 1]], dist[bnd[j]:bnd[j + 1]])
+            if USE_LGEO:
+                nbk = nb_.astype(np.int32)
+                for j, i in enumerate(chunk): NBK[i] = nbk[bnd[j]:bnd[j + 1]]
+        LN[_sp] = dict(ids=ids_sp, pos=pos); del Dx, index
+        print(f'v3k.6 LNBNN index {_sp}: {len(have)} photos, {len(own)} keypoints indexed, all keypoints searched | {round(time.time() - _t0)} s')
+def lnbnn_matrix(sp, q_ids, g_ids, g_labs, uniq):
+    """(queries x animals) LNBNN score using only the given gallery photos (self, held-out and test photos drop out)"""
+    L_ = LN[sp]; col = {u: k for k, u in enumerate(uniq)}; nid = len(uniq)
+    ident = np.full(len(L_['ids']) + 1, -1, np.int64)
+    for gid, lab in zip(g_ids, g_labs): ident[L_['pos'][str(gid)]] = col[lab]
+    S_ = np.zeros((len(q_ids), nid), np.float32)
+    for a, qid in enumerate(q_ids):
+        if str(qid) not in NBR: continue
+        img, dist = NBR[str(qid)]; idn = ident[img]; ok = idn >= 0; cs = np.cumsum(ok, 1); use = ok & (cs <= LN_K); at = ok & (cs == LN_K + 1)
+        norm = np.where(at.any(1), (dist * at).sum(1), dist[:, -1]); r, j = np.nonzero(use)
+        if not len(r): continue
+        c = idn[r, j]; v = np.maximum(norm[r] - dist[r, j], 0); _, first = np.unique(r * nid + c, return_index=True)
+        S_[a] = np.bincount(c[first], weights=v[first], minlength=nid)
+    return S_
+LGEO_NAMES = ['lgeo', 'lgeo_n', 'lgeo_cov', 'lgeo_ratio', 'lgeo_lscale', 'lgeo_rot']
+def lnbnn_ident(sp, g_ids, g_labs, uniq):
+    L_ = LN[sp]; col = {u: k for k, u in enumerate(uniq)}; ident = np.full(len(L_['ids']) + 1, -1, np.int64)
+    for gid, lab in zip(g_ids, g_labs): ident[L_['pos'][str(gid)]] = col[lab]
+    return ident
+def lgeo_one(qid, ident, cand, nid):
+    """v3k.8: for each candidate animal, LNBNN matches (distinctive vs the other animals) that also agree in position (RANSAC).
+    Returns {animal: (weighted inliers, inliers, coverage of the query's keypoint area, inlier ratio, |log scale|, |rotation|)} for the best photo."""
+    qid = str(qid); res = {}
+    if qid not in NBR or qid not in NBK or not len(NBR[qid][0]): return res
+    img, dist = NBR[qid]; nbk = NBK[qid]; idn = ident[img]; ok = idn >= 0; cs = np.cumsum(ok, 1); use = ok & (cs <= LN_K); at = ok & (cs == LN_K + 1)
+    norm = np.where(at.any(1), (dist * at).sum(1), dist[:, -1]); r, j = np.nonzero(use); c = idn[r, j]
+    keep = np.isin(c, cand); r, j, c = r[keep], j[keep], c[keep]
+    if not len(r): return res
+    _, first = np.unique(r * nid + c, return_index=True); r, j, c = r[first], j[first], c[first]
+    w = np.maximum(norm[r] - dist[r, j], 0); gk = nbk[r, j]; gimg = img[r, j]
+    sp_ = 'leopard'; qxy = SIFT_XY[qid].astype(np.float32); KX = KXY[sp_]
+    qhull = cv2.contourArea(cv2.convexHull(qxy)) if len(qxy) >= 3 else 1.0
+    for cc in np.unique(c):
+        m = c == cc; best = (0.0, 0, 0.0, 0.0, 0.0, 0.0)
+        for im in np.unique(gimg[m]):
+            mm = m & (gimg == im)
+            if mm.sum() < 3: continue
+            P = qxy[r[mm]]; Q = KX[gk[mm]]
+            M, inl_ = cv2.estimateAffinePartial2D(P, Q, method=cv2.RANSAC, ransacReprojThreshold=8.0)
+            if inl_ is None or M is None: continue
+            inl_ = inl_.ravel().astype(bool); n = int(inl_.sum()); s = float(w[mm][inl_].sum())
+            cov = cv2.contourArea(cv2.convexHull(P[inl_])) / max(qhull, 1.0) if n >= 3 else 0.0
+            sc = float(np.hypot(M[0, 0], M[1, 0])); rot = float(abs(np.degrees(np.arctan2(M[1, 0], M[0, 0]))))
+            best = max(best, (s, n, cov, n / mm.sum(), abs(np.log(max(sc, 1e-3))), rot))
+        res[int(cc)] = best
+    return res
 n_have = sum(str(i) in SIFT_DESC for i in list(train['id']) + list(test['id']))
 print('SIFT loaded for', n_have, 'of', len(train) + len(test), 'images | median keypoints per image:',
       int(np.median([len(v) for v in SIFT_DESC.values()])) if SIFT_DESC else 0)
@@ -677,7 +771,17 @@ USE_RECIPROCAL = True
 DIFF_ALPHA, DIFF_STEPS = 0.4, 3
 RECIP_K = 15
 
-# >>> LAKSHAY v3k.5 part 1/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 11 line(s) here
+def reciprocal_scores(Xq, Xg, start):
+    # Sparse reciprocal-neighbour Jaccard similarity, without dense all-pairs Jaccard.
+    Z = np.concatenate([Xq, Xg]); N = len(Z); k = min(RECIP_K, N-1)
+    sim = Z @ Z.T; np.fill_diagonal(sim, -np.inf)
+    nn = np.argpartition(-sim, k-1, axis=1)[:, :k]; del sim
+    A = csr_matrix((np.ones(N*k, dtype=np.float32), (np.repeat(np.arange(N), k), nn.ravel())), shape=(N,N))
+    A = A.multiply(A.T).tocsr(); A.setdiag(1); A.eliminate_zeros()
+    degree = np.asarray(A.sum(1)).ravel()
+    inter = (A[:len(Xq)] @ A[len(Xq):].T).toarray()
+    jac = inter / np.maximum(degree[:len(Xq),None] + degree[None,len(Xq):] - inter, 1)
+    return np.maximum.reduceat(jac, start, axis=1)
 STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
 DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
 T2T_K, T2T_THR = 10, 0.1     # v3i: neighbours and similarity floor for the test-to-test propagated score
@@ -815,9 +919,42 @@ def addon_features(Xg, labs_o, gview, start, ends, Xq, qview, b, S, SQ, conf, la
 # coverage, ranks); its top SL_UNION_K animals join the candidate union and its probability is a ranker feature.
 SL_POOL = 150
 SL_FEATS = ['b', 'lda', 'mlp', 'glob', 'samev', 'diffv', 'r_b', 'r_lda', 'r_mlp', 'r_glob', 'r_fus', 'nimg', 'nview', 'has_view', 'q_top1']
-# >>> LAKSHAY v3k.5 part 2/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 26 line(s) here
-# >>> LAKSHAY v3k.5 part 3/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 3 line(s) here
-# >>> LAKSHAY v3k.5 part 4/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 2 line(s) here
+# v3k.8b: LNBNN removed from the specialist again (v3k.7 on the leaderboard: specialist weight 26% -> 63%, new-first 41.7% -> 46.1%, score 0.850 -> 0.833)
+def sl_feats(gal, query, score, res, mlp, truth=None):
+    """per species: (query index, candidate index, features, label) for the SL_POOL best animals of the base+LDA fusion"""
+    out = {}; Xg_all = X(gal)
+    for sp, (qi, uniq, b) in score.items():
+        gi = np.where(gal['species'].to_numpy() == sp)[0]; labs = gal['identity'].to_numpy()[gi]; order = np.argsort(labs, kind='stable')
+        _, start = np.unique(labs[order], return_index=True); nid = len(start); idg = np.repeat(np.arange(nid), np.diff(np.append(start, len(labs))))
+        Xg = Xg_all[gi][order]; Xq = X(query.iloc[qi]); gview = gal['viewpoint'].fillna('missing').to_numpy()[gi][order]; qview = query['viewpoint'].fillna('missing').to_numpy()[qi]
+        S = Xq @ Xg.T
+        lda = LinearDiscriminantAnalysis(n_components=min(100, nid - 1)).fit(Xg[:, :300], idg); Lq = lda.transform(Xq[:, :300]); Lg = lda.transform(Xg[:, :300])
+        Lq /= np.linalg.norm(Lq, axis=1, keepdims=True); Lg /= np.linalg.norm(Lg, axis=1, keepdims=True)
+        Lc = np.add.reduceat(Lg, start, 0); Lc /= np.linalg.norm(Lc, axis=1, keepdims=True); LD = np.maximum.reduceat(Lq @ Lg.T, start, axis=1) + 0.5 * (Lq @ Lc.T)
+        samev = np.full(b.shape, -1.0); diffv = np.full(b.shape, -1.0)
+        for v in np.unique(qview):
+            qq = np.flatnonzero(qview == v); m_same = gview == v
+            samev[qq] = np.maximum.reduceat(np.where(m_same[None], S[qq], -1.0), start, axis=1); diffv[qq] = np.maximum.reduceat(np.where(~m_same[None], S[qq], -1.0), start, axis=1)
+        nimg = np.bincount(idg, minlength=nid); nview = np.array([len(set(gview[idg == c])) for c in range(nid)])
+        rk = lambda a: np.argsort(np.argsort(-a, 1), 1) + 1
+        rb, rl, rm, rg = rk(b), rk(LD), rk(mlp[sp]), rk(res[sp][2]); rf = rk(1 / (60 + rb) + 1 / (60 + rl))
+        qa, ca = np.where(rf <= min(SL_POOL, nid))
+        F = pd.DataFrame(dict(b=b[qa, ca], lda=LD[qa, ca], mlp=mlp[sp][qa, ca], glob=res[sp][2][qa, ca], samev=samev[qa, ca], diffv=diffv[qa, ca],
+                              r_b=rb[qa, ca], r_lda=rl[qa, ca], r_mlp=rm[qa, ca], r_glob=rg[qa, ca], r_fus=rf[qa, ca], nimg=nimg[ca], nview=nview[ca],
+                              has_view=(samev[qa, ca] > -1).astype(int), q_top1=b.max(1)[qa]))
+        if USE_LNBNN and sp not in LN: F['lnb'] = np.nan; F['r_lnb'] = np.nan; F['q_lnb1'] = np.nan
+        if USE_LNBNN and sp in LN:   # v3k.6: LNBNN lifts the specialist's recovery of missed leopards from 36% to 50% in local tests
+            LNBs = lnbnn_matrix(sp, query['id'].astype(str).to_numpy()[qi], gal['id'].astype(str).to_numpy()[gi][order], labs[order], uniq)
+            F['lnb'] = LNBs[qa, ca]; F['r_lnb'] = rk(LNBs)[qa, ca]; F['q_lnb1'] = LNBs.max(1)[qa]
+        F['a'] = qa; F['c'] = ca; F['sp'] = sp
+        if truth is not None: F['y'] = (uniq[ca] == truth[qi][qa]).astype(int); F['grp'] = query['identity'].to_numpy()[qi][qa]
+        out[sp] = (F, b.shape)
+    return out
+def sl_model(F):
+    return lgb.LGBMClassifier(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=50, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+                              verbose=-1, random_state=SEED).fit(F[SL_FEATS], F['y'])
+def sl_matrix(F, shape, p):
+    M_ = np.zeros(shape); M_[F['a'].to_numpy(), F['c'].to_numpy()] = p; return M_
 
 def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, slp=None):
     """one row per (query, candidate) and one new_individual row per query"""
@@ -870,6 +1007,11 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                     center = Xg[gg].mean(0); center /= max(np.linalg.norm(center),1e-12)
                     VM['view_cen'][qq,c] = Xq[qq] @ center
                     VM['view_count'][qq,c] = len(gg)
+        LNB = None
+        if USE_LNBNN and sp in LN:   # v3k.6
+            LNB = lnbnn_matrix(sp, query['id'].astype(str).to_numpy()[qi], gal['id'].astype(str).to_numpy()[gi][order], labs[order], uniq)
+            IDN_G = lnbnn_ident(sp, gal['id'].astype(str).to_numpy()[gi][order], labs[order], uniq) if USE_LGEO else None   # v3k.8
+            LNBn = LNB / np.maximum(np.array([len(SIFT_DESC.get(str(i), [])) for i in query['id'].to_numpy()[qi]], np.float32), 1)[:, None]
         tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
         SLP = None if slp is None else slp.get(sp)   # v3k.5: shortlist specialist probabilities (queries x animals)
         AD = addon_features(Xg, labs[order], gview, start, ends, Xq, qview, b, S, SQ, conf, lab_q, gal['id'].astype(str).to_numpy()[gi][order], query['id'].astype(str).to_numpy()[qi])   # v3k
@@ -877,12 +1019,14 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
             q = dict(qid=qcount, qrow=qi[a], sp=int(sp == 'leopard'), q_top1=o[0], q_mar=o[0] - o[1], q_glob1=st['glob'][a].max(), q_dens=dens[a], q_mlp1=mlp[sp][a].max(),
                      q_inl1=inl[sp][a].max(), q_raw1=raw[sp][a].max(), q_recon=_recon[r_], q_norm=_rawn[r_], q_nkp=len(SIFT_XY.get(str(qids[a]), [])), q_decoy=dec[a])
+            if LNB is not None: o_l = np.sort(LNB[a])[::-1]; q.update(q_lnb1=float(o_l[0]), q_lnb_mar=float(o_l[0] - (o_l[1] if len(o_l) > 1 else 0.0)))   # v3k.6
             base_candidates = np.argsort(-b[a])[:STACK_NC]
             candidates = base_candidates
             if USE_UNION:
                 extra = [(PROPS[a],15), (EXP[a],15), (mlp[sp][a],15), (st['rawcos'][a],10)]
                 if USE_LDA_UNION: extra.append((AD['ldamax'][a] + 0.5 * AD['ldacen'][a], LDA_UNION_K))   # v3k.4: LDA puts 24% of the missed leopards in its own top 20
                 if SLP is not None: extra.append((SLP[a], SL_UNION_K))   # v3k.5: shortlist specialist
+                if LNB is not None: extra.append((np.where(LNB[a] > 0, LNB[a], np.nan), LNB_K))   # v3k.6: LNBNN candidates
                 if USE_DIFFUSION: extra.append((DIFF[a],15))
                 if USE_RECIPROCAL: extra.append((REC[a],15))
                 if USE_VIEW: extra.append((VM['view_max'][a],15))
@@ -895,6 +1039,10 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                     ix = np.flatnonzero(valid)
                     additions.append(ix[np.argsort(-values[ix])[:k]])
                 candidates = np.unique(np.concatenate(additions))
+            GEO = None
+            if LNB is not None and USE_LGEO:   # v3k.8: geometry-checked distinctive matches for this query's candidates
+                GEO = lgeo_one(qids[a], IDN_G, candidates, len(uniq)); _gs = sorted([x[0] for x in GEO.values()], reverse=True) + [0.0, 0.0]
+                q.update(q_lgeo1=_gs[0], q_lgeo_mar=_gs[0] - _gs[1], q_lgeo_cnt=sum(x[1] >= 6 for x in GEO.values()))
             for c in candidates:
                 rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
                                  **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
@@ -903,6 +1051,8 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
                                  **{n: AD[n][a, c] for n in ['pairmax', 'pairmean', 'ldamax', 'ldacen', 'samev', 'diffv', 'vote10', 'crc_res', 'crc_mass', 'ex_raw', 'ex_inl', 'qs_raw', 'qs_inl']},
                                  qs_prop_rel=AD['qs_prop'][a, c] - b[a, c],
                                  **({'sl_p': SLP[a, c], 'sl_rel': SLP[a, c] - SLP[a].max()} if SLP is not None else {}),
+                                 **({'lnb': LNB[a, c], 'lnb_n': LNBn[a, c], 'lnb_rank': int((LNB[a] > LNB[a, c]).sum())} if LNB is not None else {}),
+                                 **(dict(zip(LGEO_NAMES, GEO.get(int(c), (0.0, 0, 0.0, 0.0, np.nan, np.nan)))) if GEO is not None else {}),
                                  **({'diff': DIFF[a,c]} if USE_DIFFUSION else {}),
                                  **({'recip': REC[a,c]} if USE_RECIPROCAL else {}),
                                  **({key: mat[a,c] for key,mat in VM.items()} if USE_VIEW else {})))
@@ -919,6 +1069,15 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0, s
     df['ex_inl_rel'] = df['ex_inl'] - g_['ex_inl'].transform('max'); df['ex_raw_rel'] = df['ex_raw'] - g_['ex_raw'].transform('max'); df['q_exinl1'] = g_['ex_inl'].transform('max')
     df['crc_res_rel'] = g_['crc_res'].transform('min') - df['crc_res']; df['crc_mass_rel'] = df['crc_mass'] - g_['crc_mass'].transform('max')
     df['qs_inl_rel'] = df['qs_inl'] - g_['qs_inl'].transform('max')
+    if USE_LNBNN:   # v3k.6 (hyena rows have no LNBNN values)
+        for _c in ['lnb', 'lnb_n', 'lnb_rank', 'q_lnb1', 'q_lnb_mar']:
+            if _c not in df: df[_c] = np.nan
+        df['lnb_rel'] = df['lnb'] - df['q_lnb1']
+    if USE_LNBNN and USE_LGEO:   # v3k.8 (hyena rows: NaN)
+        for _c in LGEO_NAMES + ['q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt']:
+            if _c not in df: df[_c] = np.nan
+        g_ = df.groupby('qid')
+        for _c in ['lgeo', 'lgeo_n', 'lgeo_cov']: df[_c + '_rel'] = df[_c] - g_[_c].transform('max')
     return df, qcount
 RETRIEVAL_LOG = []   # v3k.3: where the true animal sits for known validation queries
 
@@ -932,6 +1091,8 @@ if USE_VIEW: STACK_FEATS += ['view_max','view_top2','view_cen','other_max','view
 if USE_DIFFUSION: STACK_FEATS += ['diff']
 if USE_RECIPROCAL: STACK_FEATS += ['recip']
 if USE_SL: STACK_FEATS += ['sl_p', 'sl_rel']   # v3k.5
+if USE_LNBNN: STACK_FEATS += ['lnb', 'lnb_n', 'lnb_rank', 'lnb_rel', 'q_lnb1', 'q_lnb_mar']   # v3k.6
+if USE_LNBNN and USE_LGEO: STACK_FEATS += LGEO_NAMES + ['lgeo_rel', 'lgeo_n_rel', 'lgeo_cov_rel', 'q_lgeo1', 'q_lgeo_mar', 'q_lgeo_cnt']   # v3k.8: +0.0022 on all 3 splits locally
 STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
 STACK_BAG = 5               # v3h: number of rankers (different seeds) whose per-query ranks are averaged
 def new_ranker(seed=SEED):
@@ -972,10 +1133,19 @@ for g_, v_ in stack_splits:
 stack_tau, _ = tune_tau(stack_splits, [p[0] for p in stack_parts], taus4, plot=False)
 print('tau on the matched splits (base score incl. raw match bonus):', stack_tau)
 # --- [Himanshu] v3k.5: shortlist specialist, out-of-fold on the matched splits (grouped by animal), then one model on all splits for the test ---
-# >>> LAKSHAY v3k.5 part 5/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 8 line(s) here
-    # >>> LAKSHAY v3k.5 part 6/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 1 line(s) here
-    # >>> BHAWNA v3k.5 part 1/1: recall printout for the shortlist specialist -- Bhawna adds 3 line(s) here
-    # >>> LAKSHAY v3k.5 part 7/7: shortlist specialist (LightGBM) and its out-of-fold training -- Lakshay adds 1 line(s) here
+SLP_SPLITS = [None] * len(stack_splits); sl_final = None
+if USE_SL:
+    SLF = []
+    for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
+        for sp, (F, shape) in sl_feats(g_, v_, p[0], p[1], p[4], truth=v_['truth'].to_numpy()).items(): F['split'] = k; F['shape0'] = shape[0]; F['shape1'] = shape[1]; SLF.append(F)
+    SLF = pd.concat(SLF, ignore_index=True); SLF['p'] = 0.0
+    for trn, tst in GroupKFold(5).split(SLF, SLF['y'], SLF['grp']):
+        SLF.loc[SLF.index[tst], 'p'] = sl_model(SLF.iloc[trn]).predict_proba(SLF.iloc[tst][SL_FEATS])[:, 1]
+    SLP_SPLITS = [{sp: sl_matrix(d, (int(d.shape0.iloc[0]), int(d.shape1.iloc[0])), d['p'].to_numpy()) for sp, d in SLF[SLF.split == k].groupby('sp')} for k in range(len(stack_splits))]
+    pos = SLF[SLF.y == 1].copy(); pos['r_sl'] = SLF.groupby(['split', 'sp', 'a'])['p'].rank(ascending=False, method='first').reindex(pos.index)
+    for sp, d in pos.groupby('sp'):
+        print(f'v3k.5 shortlist ({sp}, known queries whose animal is in the pool): top 20 by base {np.mean(d.r_b <= 20):.4f} | by specialist {np.mean(d.r_sl <= 20):.4f} | top 40: {np.mean(d.r_b <= 40):.4f} vs {np.mean(d.r_sl <= 40):.4f}')
+    sl_final = sl_model(SLF)
 TS, qc = [], 0
 for k, ((g_, v_), p) in enumerate(zip(stack_splits, stack_parts)):
     T_, qc = stack_rows(g_, v_, *p, stack_tau, truth=v_['truth'].to_numpy(), qid0=qc, slp=SLP_SPLITS[k]); T_['split'] = k; T_['group'] = v_['identity'].to_numpy()[T_['qrow'].to_numpy()]; TS.append(T_)
@@ -999,6 +1169,65 @@ print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} 
 USE_STACK = cv_stack > cv_base
 print('use the ranker for the submission:', USE_STACK)
 
+# --- [Himanshu] v3k.7: second round of test-to-test evidence from the ranker's own scores ---
+# Each query's 10 most similar other queries vote with their round-1 ranker scores (not base scores). On the matched splits only
+# neighbours from other cross-validation folds vote, so a vote never comes from a model that saw the query's animal.
+# Local test: +0.0015 on all three splits, test-like +0.0023.
+USE_ROUND2, R2_K, R2_THR = False, 10, 0.1   # v3k.8b: off (small CV gain, test features built differently from training)
+R2_FEATS = ['exp2', 'prop2', 'prop2_rel', 'newnb2']
+def fit_ranker_f(T, feats):
+    T = T.sort_values('qid', kind='stable'); grp = T.groupby('qid', sort=False).size().to_numpy()
+    lgbs = [new_ranker(SEED + s).fit(T[feats], T['lab'], group=grp) for s in range(STACK_BAG)]
+    xgbs = []
+    if USE_XGB:
+        import xgboost as xgb
+        xgbs = [xgb.XGBRanker(objective='rank:ndcg', n_estimators=300, learning_rate=0.05, max_depth=4, subsample=0.8, colsample_bytree=0.8, min_child_weight=5,
+                              lambdarank_num_pair_per_sample=8, random_state=SEED + s).fit(T[feats].astype(np.float32), T['lab'], group=grp) for s in range(XGB_BAG)]
+    return MixRanker(lgbs, xgbs)
+def round2_feats(Tdf, qframe_of, fold_of=None):
+    """round-2 columns aligned with Tdf (needs qid, qrow, cand, is_new, pred, sp; split on the matched splits)"""
+    out = pd.DataFrame(np.nan, index=Tdf.index, columns=['exp2', 'prop2', 'newnb2'])
+    keys = ['split', 'sp'] if 'split' in Tdf.columns else ['sp']
+    for key, d in Tdf.groupby(keys):
+        qframe = qframe_of(key); info = []
+        for q, r in d.groupby('qid', sort=False):
+            kn = r[r.is_new == 0]; nw = r[r.is_new == 1]; pn = float(nw['pred'].iloc[0]) if len(nw) else -np.inf
+            sc = dict(zip(kn['cand'], kn['pred'])); best = max(sc, key=sc.get) if sc else None
+            info.append((q, int(r['qrow'].iloc[0]), sc, best, bool(best is not None and sc[best] > pn), r.index, kn.index, kn['cand'].to_numpy()))
+        Xq = X(qframe.iloc[[x[1] for x in info]]); S = Xq @ Xq.T; np.fill_diagonal(S, -9)
+        if fold_of is not None:
+            fq = np.array([fold_of[x[0]] for x in info]); S[fq[:, None] == fq[None, :]] = -9
+        nbr = np.argsort(-S, 1)[:, :R2_K]
+        for i, (q, qrow, sc, best, conf, rows_all, rows_kn, cands) in enumerate(info):
+            e = np.full(len(cands), -1.0); pr = np.zeros(len(cands)); ws = nn = 0.0
+            for j in nbr[i]:
+                w = S[i, j]
+                if w <= R2_THR: continue
+                scj, bj, cj = info[j][2], info[j][3], info[j][4]
+                if cj: e = np.where(cands == bj, np.maximum(e, w), e)
+                mn = min(scj.values()) if scj else 0.0
+                pr += w * np.array([scj.get(c, mn) for c in cands]); ws += w; nn += w * (not cj)
+            out.loc[rows_kn, 'exp2'] = e
+            if ws > 0: out.loc[rows_kn, 'prop2'] = pr / ws; out.loc[rows_all, 'newnb2'] = nn / ws
+    out['prop2_rel'] = out['prop2'] - out.groupby(Tdf['qid'])['prop2'].transform('max')
+    return out
+if USE_STACK and USE_ROUND2:
+    fold_of = {}
+    for f_, (trq, teq) in enumerate(GroupKFold(5).split(qg, groups=qg.values)):   # same folds as the cross-validation above
+        for q in qg.index[teq]: fold_of[q] = f_
+    R2 = round2_feats(TS, lambda key: stack_splits[key[0]][1], fold_of)
+    for c in R2_FEATS: TS[c] = R2[c].to_numpy()
+    TS['pred2'] = 0.0
+    for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
+        tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq]))
+        TS.loc[te_, 'pred2'] = fit_ranker_f(tr_, STACK_FEATS + R2_FEATS).predict(TS.loc[te_, STACK_FEATS + R2_FEATS], TS.loc[te_, 'qid'])
+    cv_r2 = map_from(TS, 'pred2')
+    for k in range(len(STACK_SEEDS)):
+        d = TS[TS.split == k]; print(f'  v3k.7 matched split {k}: ranker {map_from(d, "pred"):.4f} | round 2 {map_from(d, "pred2"):.4f}')
+    print(f'v3k.7 round 2: ranker {cv_stack:.4f} -> round 2 {cv_r2:.4f} | gain {cv_r2 - cv_stack:+.4f}')
+    USE_ROUND2 = cv_r2 > cv_stack
+    print('use round 2 for the submission:', USE_ROUND2)
+
 # --- [Himanshu] v3f: final ranker and test predictions ---
 if USE_STACK:
     ranker = fit_ranker(TS)
@@ -1008,6 +1237,12 @@ if USE_STACK:
         SLP_TEST = {sp: sl_matrix(F, shape, sl_final.predict_proba(F[SL_FEATS])[:, 1]) for sp, (F, shape) in sl_feats(train, test, test_parts[0], test_parts[1], test_parts[4]).items()}
     TT, _ = stack_rows(train, test, *test_parts, stack_tau, slp=SLP_TEST)
     TT['pred'] = ranker.predict(TT[STACK_FEATS], TT['qid'])
+    if USE_ROUND2:   # v3k.7: round-2 features from the round-1 test scores, then the round-2 ranker
+        ranker2 = fit_ranker_f(TS, STACK_FEATS + R2_FEATS)
+        R2t = round2_feats(TT, lambda key: test)
+        for c in R2_FEATS: TT[c] = R2t[c].to_numpy()
+        TT['pred'] = ranker2.predict(TT[STACK_FEATS + R2_FEATS], TT['qid']); print('v3k.7: test predictions from the round-2 ranker')
+    # >>> VARUN v3k.8b part 1/1: keep the new_individual-first share inside the band -- Varun adds 17 line(s) here
     top5 = TT.sort_values(['qid', 'pred'], ascending=[True, False], kind='stable').groupby('qid').head(5)
     lists = top5.groupby('qid').agg(qrow=('qrow', 'first'), cands=('cand', list))
     stack_pred = [None] * len(test)
