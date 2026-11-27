@@ -1364,7 +1364,12 @@ if USE_STACK:
     _nq = TT.qid.nunique(); _an = TT[TT.is_new == 0].groupby('qid')['pred'].max(); _nw = TT[TT.is_new == 1].set_index('qid')['pred']
     _mar = (_nw - _an.reindex(_nw.index)).dropna(); _first = _mar[_mar > 0]; _second = _mar[_mar <= 0]
     print(f'v3k.8b: new_individual first before the band: {len(_first) / _nq:.3f}')
-    # >>> BHAWNA v3k.11 part 1/1: validation-to-test shift report -- Bhawna adds 6 line(s) here
+    # v3k.11: shift detector -- how far each group's features move between validation (TS) and test (TT), in validation standard deviations
+    _rows = []
+    for _fam, _cols in FAMILIES.items():
+        _z = [abs(TT[c].mean() - TS[c].mean()) / (TS[c].std() + 1e-9) for c in _cols if c in TT and TS[c].notna().any()]
+        if _z: _rows.append((_fam, round(float(np.nanmax(_z)), 2), round(float(np.nanmean(_z)), 2)))
+    print('v3k.11 validation->test shift per group (max | mean, in std units; above ~0.5 = watch):', sorted(_rows, key=lambda r: -r[1]))
     _excess = len(_first) - int(round(NEW_FIRST_HI * _nq)); _short = int(round(NEW_FIRST_LO * _nq)) - len(_first)
     if _excess > 0:      # too many new-first: the closest calls move new_individual to 2nd place
         _m = (TT.is_new == 1) & TT.qid.isin(_first.sort_values().index[:_excess])
