@@ -17,7 +17,7 @@ FEATURE_MODE = 'pca_whiten'  # 'raw', 'center' or 'pca_whiten'
 PCA_DIM = 2000           # used only when FEATURE_MODE == 'pca_whiten'
 WHITEN_REG = 0.03         # added to every PCA variance (relative to the mean variance) before dividing; v2c: 0.8151 vs 0.8124 at 0.01
 CENTROID_W = 0.5         # weight of the identity-centroid similarity in the identity score (0 = plain max, v2a)
-RUN_NAME = 'v3h-tuned'     # shows up in the output file name
+RUN_NAME = 'v3i-t2t'     # shows up in the output file name
 # --- v3a: SIFT matching on the provided keypoints (classical ratio test + RANSAC, no learned features) ---
 SIFT_K = 20              # candidate identities per query that get SIFT-checked (the best K by the global score)
 SIFT_M = 3               # images per candidate identity that are matched against the query (the M most similar by global score)
@@ -653,6 +653,7 @@ STACK_SEEDS = [0, 1, 2]     # matched validation splits used as training data fo
 STACK_NC = 20               # candidate animals per query (plus new_individual)
 STACK_RAW_W = 0.06          # raw match bonus inside the base score (value chosen on all three matched splits in local tests)
 DECOY_CUT = 0.9             # cosine-distance cut for grouping confidently-new queries into pseudo-new animals
+# >>> LAKSHAY v3i part 1/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 1 line(s) here
 
 def matched_split(seed, new_frac=0.15, hold=0.15, link=0.5, single_share=0.5):
     """new animals: all their images. Known animals: a share `hold` of images held out, either whole near-duplicate groups or single images"""
@@ -714,6 +715,7 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
         nimg = np.diff(np.append(start, len(labs))); views = [set(gview[s0:e0]) for s0, e0 in zip(start, ends)]
         rank = lambda a: np.argsort(np.argsort(-a, 1), 1); Rv, Rg, Rm = rank(b), rank(st['glob']), rank(mlp[sp])
         dens = np.sort(S, 1)[:, -10:].mean(1); top = b.max(1); dec = decoy_support(Xq, top, tau[sp])
+        # >>> LAKSHAY v3i part 2/2: test-to-test evidence (EXP, PROPS) -- Lakshay adds 7 line(s) here
         tr = None if truth is None else truth[qi]; qids = query['id'].to_numpy()[qi]
         for a in range(len(qi)):
             o = np.sort(b[a])[::-1]; r_ = _row(qids[a])
@@ -722,14 +724,28 @@ def stack_rows(gal, query, score, res, inl, raw, mlp, tau, truth=None, qid0=0):
             for c in np.argsort(-b[a])[:STACK_NC]:
                 rows.append(dict(q, is_new=0, cand=uniq[c], lab=int(tr is not None and uniq[c] == tr[a]), v3b=b[a, c], rel=b[a, c] - o[0], rank_v3b=Rv[a, c], rank_glob=Rg[a, c],
                                  **{f'c_{n}': st[n][a, c] for n in ['max', 'top2', 'top3', 'top5', 'cen', 'rawcos', 'gap', 'glob']},
-                                 nimg=np.log(nimg[c]), nview=len(views[c]), sameview=int(qview[a] in views[c]), mlp=mlp[sp][a, c], rank_mlp=Rm[a, c], inl=inl[sp][a, c], raw=raw[sp][a, c]))
+                                 nimg=np.log(nimg[c]), nview=len(views[c]), sameview=int(qview[a] in views[c]), mlp=mlp[sp][a, c], rank_mlp=Rm[a, c], inl=inl[sp][a, c], raw=raw[sp][a, c],
+                                 exp=EXP[a, c], prop=PROPS[a, c], exp_rel=EXP[a, c] - o[0], prop_rel=PROPS[a, c] - b[a, c]))
             rows.append(dict(q, is_new=1, cand='new_individual', lab=int(tr is not None and tr[a] == 'new_individual')))
             qcount += 1
     return pd.DataFrame(rows), qcount
 
 STACK_FEATS = ['is_new', 'v3b', 'rel', 'rank_v3b', 'rank_glob', 'c_max', 'c_top2', 'c_top3', 'c_top5', 'c_cen', 'c_rawcos', 'c_gap', 'c_glob', 'nimg', 'nview', 'sameview',
-               'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy']
-# >>> LAKSHAY v3h part 1/1: tuned ranker (7 leaves) and 5-seed rank averaging -- Lakshay adds 13 line(s) here
+               'mlp', 'rank_mlp', 'inl', 'raw', 'sp', 'q_top1', 'q_mar', 'q_glob1', 'q_dens', 'q_mlp1', 'q_inl1', 'q_raw1', 'q_recon', 'q_norm', 'q_nkp', 'q_decoy',
+               'exp', 'prop', 'exp_rel', 'prop_rel']
+STACK_LEAVES = 7            # v3h: simpler trees (7 leaves beat 15 on all three local splits)
+STACK_BAG = 5               # v3h: number of rankers (different seeds) whose per-query ranks are averaged
+def new_ranker(seed=SEED):
+    return lgb.LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05, num_leaves=STACK_LEAVES, min_child_samples=40, subsample=0.8, subsample_freq=1,
+                          colsample_bytree=0.8, lambdarank_truncation_level=5, verbose=-1, random_state=seed)
+class BaggedRanker:
+    """STACK_BAG rankers with different seeds; predict() returns, for every row, the mean of its within-query rank (0..1) over the rankers"""
+    def __init__(self, models): self.models = models
+    def predict(self, X, qid):
+        return np.mean([pd.Series(m.predict(X)).groupby(np.asarray(qid)).rank(pct=True).to_numpy() for m in self.models], axis=0)
+def fit_ranker(T):
+    T = T.sort_values('qid', kind='stable'); grp = T.groupby('qid', sort=False).size().to_numpy()
+    return BaggedRanker([new_ranker(SEED + s).fit(T[STACK_FEATS], T['lab'], group=grp) for s in range(STACK_BAG)])
 def map_from(T, col):
     s = []
     for _, d in T.groupby('qid', sort=False):
@@ -753,9 +769,10 @@ TS['pred'] = 0.0; qg = TS.groupby('qid')['group'].first()
 for trq, teq in GroupKFold(5).split(qg, groups=qg.values):
     tr_ = TS[TS.qid.isin(set(qg.index[trq]))]; te_ = TS.qid.isin(set(qg.index[teq])); TS.loc[te_, 'pred'] = fit_ranker(tr_).predict(TS.loc[te_, STACK_FEATS], TS.loc[te_, 'qid'])
 cv_base, cv_stack = map_from(TS, 'base'), map_from(TS, 'pred')
-# >>> BHAWNA v3h part 1/1: per-split comparison printout -- Bhawna adds 3 line(s) here
-USE_STACK = cv_stack > cv_base
-print('use the ranker for the submission:', USE_STACK)
+for k in range(len(STACK_SEEDS)):
+    d = TS[TS.split == k]; print(f'  matched split {k}: base {map_from(d, "base"):.4f} | ranker {map_from(d, "pred"):.4f}')
+print(f'cross-validated MAP@5: base score {cv_base:.4f} | ranker {cv_stack:.4f} | gain {cv_stack - cv_base:+.4f}')
+# >>> VARUN v3i part 1/2: use the ranker only if it beats the base score in CV -- Varun adds 2 line(s) here
 
 # --- [Himanshu] v3f: final ranker and test predictions ---
 if USE_STACK:
@@ -772,7 +789,7 @@ if USE_STACK:
     sub = pd.DataFrame({'id': test['id'], 'predictions': [' '.join(p) for p in test_pred]})
     assert len(sub) == len(test) and sub['id'].is_unique
     assert all(1 <= len(p.split()) <= 5 and len(set(p.split())) == len(p.split()) for p in sub['predictions'])
-    print('v3h: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
-    sub.to_csv(out, index=False); print('v3h wrote', out, sub.shape); print(sub.head())
+    print('v3i: share of test rows with new_individual ranked first:', round(float(np.mean([p[0] == 'new_individual' for p in test_pred])), 3))
+    sub.to_csv(out, index=False); print('v3i wrote', out, sub.shape); print(sub.head())
 else:
-    print('v3h: ranker did not beat the base score on cross-validation, the v3e submission written above is kept')
+    # >>> VARUN v3i part 2/2: use the ranker only if it beats the base score in CV -- Varun adds 1 line(s) here
